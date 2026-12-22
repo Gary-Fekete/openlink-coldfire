@@ -50,8 +50,10 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
         return -1;
     }
 
-    /* Allocate internal state */
-    state->loader_state = malloc(sizeof(simple_flash_state_t));
+    /* Allocate internal state, zeroed: if SRAM initialisation fails below,
+     * gpl_flash_cleanup() runs before simple_flash_init() has filled it in,
+     * and would otherwise free an uninitialised pointer */
+    state->loader_state = calloc(1, sizeof(simple_flash_state_t));
     if (!state->loader_state) {
         fprintf(stderr, "Flash: Out of memory\n");
         free(state->flashloader_path);
