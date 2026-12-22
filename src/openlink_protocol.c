@@ -31,24 +31,24 @@ int usb_reset(libusb_device_handle *dev) {
 void print_hex(unsigned char* data, int size) {
     if (!g_openlink_verbose) return;  // Skip in quiet mode
     for (int i = 0; i < size; i++) {
-        printf("%02x ", data[i]);
+        DBG("%02x ", data[i]);
         if ((i + 1) % 16 == 0) {
-            printf("\n");
+            DBG("\n");
         }
     }
-    printf("\n");
+    DBG("\n");
 }
 
 void print_as_ascii(unsigned char* data, int size) {
     if (!g_openlink_verbose) return;  // Skip in quiet mode
     for (int i = 0; i < size; i++) {
         if (data[i] >= 32 && data[i] <= 126) {
-            printf("%c", data[i]);
+            DBG("%c", data[i]);
         } else {
-            printf(".");
+            DBG(".");
         }
     }
-    printf("\n");
+    DBG("\n");
 }
 
 int send_bb_command(libusb_device_handle *handle, unsigned char *cmd_data, int cmd_len, const char *cmd_name) {
@@ -62,7 +62,7 @@ int send_bb_command(libusb_device_handle *handle, unsigned char *cmd_data, int c
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd_data, sent_length);
     }
     return 0;
@@ -78,25 +78,20 @@ int send_aa_command(libusb_device_handle *handle, unsigned char *cmd_data, int c
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
         return -1;
     }
-    // printf("Sent %d bytes.\n", sent_length);
-    // print_hex(cmd_data, sent_length);
 
     // Only expect a response for aa 55 commands
     unsigned char response_buffer[256];
     int actual_response_len;
-    // printf("\nReceiving response to %s command...\n", cmd_name);
     r = libusb_bulk_transfer(handle, ENDPOINT_IN, response_buffer, 256, &actual_response_len, 10000); // 10 second timeout
     if (r < 0) {
         fprintf(stderr, "Error receiving response to %s command: %s\n", cmd_name, libusb_error_name(r));
         return -1;
     }
 
-    // printf("Received %d bytes:\n", actual_response_len);
-    // print_hex(response_buffer, actual_response_len);
 
     // Special handling for Get Device Info command to print ASCII
     if (g_openlink_verbose && cmd_len >= 6 && cmd_data[4] == 0x01 && cmd_data[5] == 0x0b && actual_response_len > 4) {
-        printf("\nResponse as ASCII:\n");
+        DBG("\nResponse as ASCII:\n");
         print_as_ascii(response_buffer + 4, actual_response_len - 4);
     }
 
@@ -121,9 +116,9 @@ int send_aa_command_no_response(libusb_device_handle *handle, unsigned char *cmd
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd_data, sent_length);
-        printf("Command sent successfully (target is now executing code)\n");
+        DBG("Command sent successfully (target is now executing code)\n");
     }
     return 0;
 }
@@ -225,7 +220,7 @@ int cmd_read_memory_byte_addr(libusb_device_handle *handle, uint32_t addr, uint8
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd, sent_length);
     }
 
@@ -239,7 +234,7 @@ int cmd_read_memory_byte_addr(libusb_device_handle *handle, uint32_t addr, uint8
     }
 
     if (g_openlink_verbose) {
-        printf("Received %d bytes:\n", actual_response_len);
+        DBG("Received %d bytes:\n", actual_response_len);
         print_hex(g_cmd_buffer, actual_response_len);
     }
 
@@ -307,7 +302,7 @@ int cmd_read_memory_word_addr(libusb_device_handle *handle, uint32_t addr, uint1
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd, sent_length);
     }
 
@@ -321,7 +316,7 @@ int cmd_read_memory_word_addr(libusb_device_handle *handle, uint32_t addr, uint1
     }
 
     if (g_openlink_verbose) {
-        printf("Received %d bytes:\n", actual_response_len);
+        DBG("Received %d bytes:\n", actual_response_len);
         print_hex(g_cmd_buffer, actual_response_len);
     }
 
@@ -452,7 +447,7 @@ int cmd_read_memory_long_addr(libusb_device_handle *handle, uint32_t addr, uint3
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd, sent_length);
     }
 
@@ -466,7 +461,7 @@ int cmd_read_memory_long_addr(libusb_device_handle *handle, uint32_t addr, uint3
     }
 
     if (g_openlink_verbose) {
-        printf("Received %d bytes:\n", actual_response_len);
+        DBG("Received %d bytes:\n", actual_response_len);
         print_hex(g_cmd_buffer, actual_response_len);
     }
 
@@ -538,8 +533,8 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
     int r;
     int sent_length;
     if (g_openlink_verbose) {
-        printf("\nSending 'Read Memory (cmd_0717)' command...\n");
-        printf("  Address: 0x%08X, Length: %d bytes (requesting %d raw)\n", addr, length, request_length);
+        DBG("\nSending 'Read Memory (cmd_0717)' command...\n");
+        DBG("  Address: 0x%08X, Length: %d bytes (requesting %d raw)\n", addr, length, request_length);
     }
     r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
@@ -547,9 +542,9 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd, 16);  // Show first 16 bytes
-        printf("\nReceiving response to cmd_0717...\n");
+        DBG("\nReceiving response to cmd_0717...\n");
     }
 
     // Read first packet
@@ -598,10 +593,10 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
     }
 
     if (g_openlink_verbose) {
-        printf("Total received: %d bytes\n", total_received);
+        DBG("Total received: %d bytes\n", total_received);
         print_hex(g_cmd_buffer, total_received > 64 ? 64 : total_received);  // Show first 64 bytes
         if (total_received > 64) {
-            printf("  ... (%d more bytes)\n", total_received - 64);
+            DBG("  ... (%d more bytes)\n", total_received - 64);
         }
     }
 
@@ -694,8 +689,8 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
     int r;
     int sent_length;
     if (g_openlink_verbose) {
-        printf("\nSending 'Read/Verify (cmd_071b)' command...\n");
-        printf("  Address: 0x%08X, Length: %d bytes\n", addr, length);
+        DBG("\nSending 'Read/Verify (cmd_071b)' command...\n");
+        DBG("  Address: 0x%08X, Length: %d bytes\n", addr, length);
     }
     r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
@@ -703,9 +698,9 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd, 16);  // Show first 16 bytes
-        printf("\nReceiving response to cmd_071b...\n");
+        DBG("\nReceiving response to cmd_071b...\n");
     }
 
     // Read first packet
@@ -754,10 +749,10 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
     }
 
     if (g_openlink_verbose) {
-        printf("Total received: %d bytes\n", total_received);
+        DBG("Total received: %d bytes\n", total_received);
         print_hex(g_cmd_buffer, total_received > 64 ? 64 : total_received);  // Show first 64 bytes
         if (total_received > 64) {
-            printf("  ... (%d more bytes)\n", total_received - 64);
+            DBG("  ... (%d more bytes)\n", total_received - 64);
         }
     }
 
@@ -776,7 +771,6 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
     // Copy data to output buffer (data starts at offset 5: after 99 66 len:2 ee)
     memcpy(buffer, &g_cmd_buffer[5], length);
 
-    //     if (g_openlink_verbose) printf("==> Read/Verify %d bytes from 0x%08X\n", length, addr);
     return 0;
 }
 
@@ -999,7 +993,6 @@ int cmd_download_block_single(libusb_device_handle *handle, uint32_t address, un
 
     // Verify response (should be 99 66 00 03 ee)
     if (recv_length >= 5 && response[0] == 0x99 && response[1] == 0x66 && response[4] == 0xee) {
-    //         if (g_openlink_verbose) printf("==> bb 66 response OK\n");
     } else {
         fprintf(stderr, "WARNING: Unexpected bb 66 response: ");
         for (int i = 0; i < recv_length && i < 10; i++) {
@@ -1008,7 +1001,6 @@ int cmd_download_block_single(libusb_device_handle *handle, uint32_t address, un
         fprintf(stderr, "\n");
     }
 
-    //     if (g_openlink_verbose) printf("==> Upload complete: %d bytes to 0x%08X\n", length, address);
     return 0;
 }
 
@@ -1037,12 +1029,11 @@ int cmd_download_block(libusb_device_handle *handle, uint32_t address, unsigned 
 
         // Progress indicator
         if (g_openlink_verbose && (offset % (CHUNK_SIZE * 5) == 0 || offset == length)) {
-            printf("  Uploaded %d / %d bytes (%.1f%%)\n",
+            DBG("  Uploaded %d / %d bytes (%.1f%%)\n",
                    offset, length, (offset * 100.0) / length);
         }
     }
 
-    //     if (g_openlink_verbose) printf("==> Upload complete: %d bytes to 0x%08X\n", length, address);
     return 0;
 }
 
@@ -1223,7 +1214,7 @@ int cmd_bdm_freeze(libusb_device_handle *handle, uint8_t *is_frozen) {
         return -1;
     }
     if (g_openlink_verbose) {
-        printf("Sent %d bytes.\n", sent_length);
+        DBG("Sent %d bytes.\n", sent_length);
         print_hex(cmd, sent_length);
     }
 
@@ -1243,7 +1234,7 @@ int cmd_bdm_freeze(libusb_device_handle *handle, uint8_t *is_frozen) {
     }
 
     if (g_openlink_verbose) {
-        printf("Received %d bytes:\n", actual_response_len);
+        DBG("Received %d bytes:\n", actual_response_len);
         print_hex(g_cmd_buffer, actual_response_len);
     }
 
@@ -1720,8 +1711,8 @@ int cmd_071e_write_sram(libusb_device_handle *handle, uint32_t addr, uint32_t da
     }
 
     if (g_openlink_verbose) {
-        printf("\nSending 'Write SRAM (cmd_071e)' command...\n");
-        printf("  Address: 0x%08X, Data: 0x%08X\n", addr, data);
+        DBG("\nSending 'Write SRAM (cmd_071e)' command...\n");
+        DBG("  Address: 0x%08X, Data: 0x%08X\n", addr, data);
     }
 
     return send_aa_command(handle, cmd, 256, "CMD 071e (Write SRAM)");
@@ -1782,10 +1773,8 @@ int sram_pre_init(libusb_device_handle *handle) {
 
     r = cmd_enter_mode(handle, 0xFC);
     if (r != 0) return -1;
-    //     printf("==> BDM initialized\n\n");
 
     // Lines 11-19: Memory window setup (9x with 0x0000)
-    //     printf("Step 3: Setting up memory windows (9x)...\n");
     for (int i = 0; i < 9; i++) {
         r = cmd_07_10(handle, 0x0000);
         if (r != 0) {
@@ -1793,10 +1782,8 @@ int sram_pre_init(libusb_device_handle *handle) {
             return -1;
         }
     }
-    //     printf("==> Memory windows configured\n\n");
 
     // Lines 20-34: BDM configuration and register writes
-    //     printf("Step 4: BDM configuration...\n");
 
     // Read register 0x2D80 twice
     r = cmd_07_13(handle, 0x2D80, &reg_value);
@@ -1843,10 +1830,8 @@ int sram_pre_init(libusb_device_handle *handle) {
 
     r = cmd_07_11(handle, 0x2980, 0x00, 0x00, 0x08, 0x0F);
     if (r != 0) return -1;
-    //     printf("==> BDM configured\n\n");
 
     // Lines 35-52: Register initialization
-    //     printf("Step 5: Register initialization...\n");
     for (uint16_t reg = 0x2180; reg <= 0x218F; reg++) {
         r = cmd_07_13(handle, reg, &reg_value);
         if (r != 0) {
@@ -1865,10 +1850,8 @@ int sram_pre_init(libusb_device_handle *handle) {
     uint8_t mem_buffer[64];
     r = cmd_0717_read_memory(handle, 0x00000000, 64, mem_buffer, sizeof(mem_buffer));
     if (r != 0) return -1;
-    //     printf("==> Registers initialized\n\n");
 
     // Lines 54-75: Additional BDM setup
-    //     printf("Step 6: Additional BDM setup...\n");
     r = cmd_07_a2(handle, 0x01);
     if (r != 0) return -1;
     r = cmd_04_40_58_04(handle);
@@ -1932,10 +1915,8 @@ int sram_pre_init(libusb_device_handle *handle) {
     if (r != 0) return -1;
     r = cmd_write_bdm_reg(handle, 0x2080, 0xCF206089);
     if (r != 0) return -1;
-    //     printf("==> Additional setup complete\n\n");
 
     // Lines 81-83: Initial verification reads
-    //     printf("Step 7: Initial verification...\n");
     r = cmd_071b(handle, 0x00000000, 4, verify_buffer, sizeof(verify_buffer));
     if (r != 0) return -1;
     r = cmd_071b(handle, 0x00000004, 4, verify_buffer, sizeof(verify_buffer));
@@ -1943,10 +1924,8 @@ int sram_pre_init(libusb_device_handle *handle) {
 
     r = cmd_write_bdm_reg(handle, 0x208F, 0xDEADBEEF);
     if (r != 0) return -1;
-    //     printf("==> Initial verification complete\n\n");
 
     // Lines 84-109: BDM register configuration
-    //     printf("Step 8: BDM register configuration...\n");
     r = cmd_07_14(handle, 0x2880, 0x00, 0x00, 0x08, 0x0F, 0xDEADBEEF);
     if (r != 0) return -1;
 
@@ -1985,10 +1964,8 @@ int sram_pre_init(libusb_device_handle *handle) {
 
     r = cmd_07_11(handle, 0x2980, 0x00, 0x00, 0x08, 0x01);
     if (r != 0) return -1;
-    //     printf("==> BDM registers configured\n\n");
 
     // Lines 112-138: Initial SRAM test pattern writes
-    //     printf("Step 9: Initial SRAM test patterns...\n");
     const uint32_t TEST_MARKER = 0x4AC84E73;
     const uint32_t MARKER_ADDR = 0x20000408;
 
@@ -2011,11 +1988,10 @@ int sram_pre_init(libusb_device_handle *handle) {
         r = cmd_071e_write_sram(handle, MARKER_ADDR, TEST_MARKER);
         if (r != 0) return -1;
     }
-    //     printf("==> Initial SRAM test patterns written\n\n");
 
-    printf("===========================================\n");
-    printf("==> SRAM Pre-Initialization Complete\n");
-    printf("===========================================\n\n");
+    DBG("===========================================\n");
+    DBG("==> SRAM Pre-Initialization Complete\n");
+    DBG("===========================================\n\n");
 
     return 0;
 }
@@ -2037,8 +2013,6 @@ int sram_validation_sequence(libusb_device_handle *handle) {
     // Silent SRAM validation sequence
 
     // Phase 1: Write test patterns to SRAM
-    //     printf("Phase 1: Writing test patterns to SRAM...\n");
-    //     printf("-------------------------------------------\n");
 
     // Test marker value and address
     const uint32_t TEST_MARKER = 0x4AC84E73;
@@ -2054,28 +2028,22 @@ int sram_validation_sequence(libusb_device_handle *handle) {
     for (int i = 0; i < num_targets; i++) {
         uint32_t target = target_addrs[i];
 
-    //         printf("\n[%d/%d] Testing address 0x%08X\n", i+1, num_targets, target);
 
         // Step 1: Write test marker to marker address
-    //         printf("  Writing 0x%08X to 0x%08X...\n", TEST_MARKER, MARKER_ADDR);
         r = cmd_071e_write_sram(handle, MARKER_ADDR, TEST_MARKER);
         if (r != 0) {
             fprintf(stderr, "   **FAILED to write test marker\n");
             return -1;
         }
-    //         printf("  ==> Test marker written\n");
 
         // Step 2: Write marker address to target address
-    //         printf("  Writing 0x%08X to 0x%08X...\n", MARKER_ADDR, target);
         r = cmd_071e_write_sram(handle, target, MARKER_ADDR);
         if (r != 0) {
             fprintf(stderr, "   **FAILED to write to target address\n");
             return -1;
         }
-    //         printf("  ==> Target address written\n");
 
         // Step 3: Verify target address with cmd_071b
-    //         printf("  Verifying 0x%08X...\n", target);
         r = cmd_071b(handle, target, 4, verify_buffer, sizeof(verify_buffer));
         if (r != 0) {
             fprintf(stderr, "   **FAILED to verify target address\n");
@@ -2084,20 +2052,15 @@ int sram_validation_sequence(libusb_device_handle *handle) {
 
         uint32_t read_value = ((uint32_t)verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
                               (verify_buffer[2] << 8) | verify_buffer[3];
-    //         printf("  Read back: 0x%08X\n", read_value);
 
         if (read_value == MARKER_ADDR) {
-    //             printf("  ==> Verification passed!\n");
         } else {
-            fprintf(stderr, "    Warning: Expected 0x%08X, got 0x%08X\n", MARKER_ADDR, read_value);
+            DBG("    Warning: Expected 0x%08X, got 0x%08X\n", MARKER_ADDR, read_value);
         }
     }
 
-    //      printf("\n ==> Phase 1 complete (%d addresses tested)\n", num_targets);
 
     // Phase 2: Validation cycles
-    //      printf("\nPhase 2: Running validation cycles...\n");
-    //      printf("-------------------------------------------\n");
 
     // Simplified validation cycle (run 3 times as a test)
     for (int cycle = 0; cycle < 3; cycle++) {
@@ -2135,7 +2098,6 @@ int sram_validation_sequence(libusb_device_handle *handle) {
             fprintf(stderr, "   **FAILED to read register 0x2D80\n");
             return -1;
         }
-    //         printf("  Register 0x2D80: 0x%08X\n", reg_value);
 
         // BDM configuration
         r = cmd_07_11(handle, 0x2980, 0x00, 0x00, 0x08, 0x0f);
@@ -2152,10 +2114,10 @@ int sram_validation_sequence(libusb_device_handle *handle) {
         }
         uint32_t marker = ((uint32_t)verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
                           (verify_buffer[2] << 8) | verify_buffer[3];
-                 printf("  Test marker value: 0x%08X\n", marker);
+                 DBG("  Test marker value: 0x%08X\n", marker);
 
         if (marker == 0xDEADBEEF) {
-           printf("  ==> Test marker verified!\n");
+           DBG("  ==> Test marker verified!\n");
         }
 
         // Read registers 0x2180-0x218F (16 sequential reads)
@@ -2166,7 +2128,6 @@ int sram_validation_sequence(libusb_device_handle *handle) {
                 return -1;
             }
         }
-    //         printf("  ==> Read 16 registers\n");
 
         // Final BDM configuration for this cycle
         r = cmd_07_11(handle, 0x2980, 0x00, 0x00, 0x08, 0x0f);
@@ -2181,10 +2142,8 @@ int sram_validation_sequence(libusb_device_handle *handle) {
             return -1;
         }
 
-    //         printf("  ==> Cycle %d complete\n", cycle + 1);
     }
 
-    //         printf("\n ==> Phase 2 complete (3 validation cycles)\n");
 
     return 0;
 }
@@ -2211,7 +2170,7 @@ int sram_init_full(libusb_device_handle *handle) {
         return -1;
     }
 
-    printf("SRAM initialized\n");
+    DBG("SRAM initialized\n");
     return 0;
 }
 
@@ -2389,11 +2348,11 @@ int cmd_07_11_read_bdm_reg(libusb_device_handle *handle, uint16_t window, uint16
     }
 
     // Debug: print response bytes
-    printf("cmd_07_11 resp: ");
+    DBG("cmd_07_11 resp: ");
     for (int i = 0; i < 12 && i < actual_length; i++) {
-        printf("%02x ", resp[i]);
+        DBG("%02x ", resp[i]);
     }
-    printf("\n");
+    DBG("\n");
 
     // Check response format: 99 66 00 07 ee [value:4]
     if (resp[0] == 0x99 && resp[1] == 0x66 && resp[4] == 0xee) {
@@ -2875,7 +2834,6 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
     int r;
     int sent_length;
 
-    //     if (g_openlink_verbose) printf("\nSending CMD 07 13 (Read Register 0x%04X)...\n", reg);
     r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 5000);
     if (r != 0) {
         fprintf(stderr, "Error sending CMD 07 13: %s\n", libusb_error_name(r));
@@ -2892,7 +2850,7 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
     }
 
     if (g_openlink_verbose) {
-        printf("Received %d bytes:\n", actual_response_len);
+        DBG("Received %d bytes:\n", actual_response_len);
         print_hex(response, actual_response_len);
     }
 
@@ -2900,7 +2858,6 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
     // Response format: [99 66] [length:2] [status:1] [data:4]
     if (actual_response_len >= 9 && response[0] == 0x99 && response[1] == 0x66 && response[4] == 0xee) {
         *value = ((uint32_t)response[5] << 24) | (response[6] << 16) | (response[7] << 8) | response[8];
-    //         if (g_openlink_verbose) printf("Register 0x%04X = 0x%08X\n", reg, *value);
         return 0;
     }
 
@@ -2926,7 +2883,7 @@ int cmd_setup_memory_windows_full(libusb_device_handle *handle) {
     int r;
     uint32_t temp_val;
 
-    printf("=== Setting Up Memory Windows (Full Sequence) ===\n");
+    DBG("=== Setting Up Memory Windows (Full Sequence) ===\n");
 
     r = cmd_07_12(handle, 0xFFFF);
     if (r != 0) return -1;
@@ -2961,7 +2918,6 @@ int cmd_setup_memory_windows_full(libusb_device_handle *handle) {
     if (r != 0) return -1;
     usleep(338);
 
-    //     printf("==> Memory windows configured\n");
     return 0;
 }
 
@@ -2982,22 +2938,21 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     int r;
     uint32_t chip_id = 0;
 
-    printf("\n");
-    printf("========================================\n");
-    printf("  Target Initialization (Full Sequence)\n");
-    printf("========================================\n\n");
+    DBG("\n");
+    DBG("========================================\n");
+    DBG("  Target Initialization (Full Sequence)\n");
+    DBG("========================================\n\n");
 
     // Phase 1: BDM Mode Entry
-    //     printf("=== Phase 1: BDM Mode Entry ===\n");
 
-    printf("Entering BDM mode (0xFC)...\n");
+    DBG("Entering BDM mode (0xFC)...\n");
     r = cmd_enter_mode(handle, 0xFC);
     if (r != 0) {
         fprintf(stderr, "**FAILED to enter BDM mode 0xFC\n");
         return -1;
     }
 
-    printf("Sending configuration command...\n");
+    DBG("Sending configuration command...\n");
     r = cmd_07_a2(handle, 0x01);
     if (r != 0) {
         fprintf(stderr, "**FAILED cmd_07_a2\n");
@@ -3010,7 +2965,7 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
         return -1;
     }
 
-    printf("Sending BDM commands (04 7f fe 02)...\n");
+    DBG("Sending BDM commands (04 7f fe 02)...\n");
     r = cmd_04_7f_fe_02(handle);
     if (r != 0) {
         fprintf(stderr, "**FAILED cmd_04_7f_fe_02 (1st)\n");
@@ -3023,21 +2978,21 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
         return -1;
     }
 
-    printf("Sending BDM status command...\n");
+    DBG("Sending BDM status command...\n");
     r = cmd_07_95(handle);
     if (r != 0) {
         fprintf(stderr, "**FAILED cmd_07_95\n");
         return -1;
     }
 
-    printf("Sending BDM command (04 40 00 02)...\n");
+    DBG("Sending BDM command (04 40 00 02)...\n");
     r = cmd_04_40_00_02(handle);
     if (r != 0) {
         fprintf(stderr, "**FAILED cmd_04_40_00_02\n");
         return -1;
     }
 
-    printf("Enabling memory access...\n");
+    DBG("Enabling memory access...\n");
     r = cmd_enable_memory_access(handle, 0x00);
     if (r != 0) {
         fprintf(stderr, "**FAILED to enable memory access\n");
@@ -3051,10 +3006,8 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
         return -1;
     }
 
-    //     printf("==> Phase 1 complete\n\n");
 
     // Phase 2: Re-initialization Cycle
-    //     printf("=== Phase 2: BDM Re-initialization ===\n");
 
     r = cmd_07_a2(handle, 0x01);
     r |= cmd_04_40_58_04(handle);
@@ -3070,61 +3023,57 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
         return -1;
     }
 
-    //     printf("==> Phase 2 complete\n\n");
 
     // Phase 3: Mode Configuration
-    //     printf("=== Phase 3: Mode Configuration ===\n");
 
-    printf("Entering mode 0xF8...\n");
+    DBG("Entering mode 0xF8...\n");
     r = cmd_enter_mode(handle, 0xF8);
     if (r != 0) {
         fprintf(stderr, "**FAILED to enter mode 0xF8\n");
         return -1;
     }
 
-    printf("Entering mode 0xF0...\n");
+    DBG("Entering mode 0xF0...\n");
     r = cmd_enter_mode(handle, 0xF0);
     if (r != 0) {
         fprintf(stderr, "**FAILED to enter mode 0xF0\n");
         return -1;
     }
 
-    printf("Entering mode 0xF8 again...\n");
+    DBG("Entering mode 0xF8 again...\n");
     r = cmd_enter_mode(handle, 0xF8);
     if (r != 0) {
         fprintf(stderr, "**FAILED to enter mode 0xF8 (2nd)\n");
         return -1;
     }
 
-    printf("Polling BDM status...\n");
+    DBG("Polling BDM status...\n");
     r = cmd_07_12(handle, 0xFFFF);
     if (r != 0) {
         fprintf(stderr, "**FAILED to poll BDM status\n");
         return -1;
     }
 
-    //     printf("==> Phase 3 complete\n\n");
 
     // Phase 4: Chip ID Detection
-    //     printf("=== Phase 4: Chip ID Detection ===\n");
 
-    printf("Reading chip ID from register 0x2D80...\n");
+    DBG("Reading chip ID from register 0x2D80...\n");
     r = cmd_07_13(handle, 0x2D80, &chip_id);
     if (r != 0) {
         fprintf(stderr, "**FAILED to read chip ID\n");
         return -1;
     }
 
-    printf("Chip ID: 0x%08X\n", chip_id);
+    DBG("Chip ID: 0x%08X\n", chip_id);
 
     // CIR will be read after system configuration when peripheral access is enabled
 
     // CRUCIAL: Sends THREE cmd 07 14 commands before SRAM access works!
     // All three use window base 0x28800000
-    printf("\nInitializing BDM registers using cmd 07 14 with window base 0x28800000...\n");
+    DBG("\nInitializing BDM registers using cmd 07 14 with window base 0x28800000...\n");
 
     // Register 0x080E = 0x00002700
-    printf("Writing register 0x080E = 0x00002700...\n");
+    DBG("Writing register 0x080E = 0x00002700...\n");
     r = cmd_07_14_write_bdm_reg(handle, 0x080E, 0x00002700);
     if (r != 0) {
         fprintf(stderr, "**FAILED to write register 0x080E!\n");
@@ -3133,7 +3082,7 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
 
     // Register 0x0C05 (RAMBAR) = 0x20000221 (from register dump)
     // Bit 9 (0x200) appears to be CRUCIAL for SRAM access!
-    printf("Writing RAMBAR (0x0C05) = 0x20000221...\n");
+    DBG("Writing RAMBAR (0x0C05) = 0x20000221...\n");
     r = cmd_07_14_write_bdm_reg(handle, 0x0C05, 0x20000221);
     if (r != 0) {
         fprintf(stderr, "**FAILED to initialize RAMBAR1!\n");
@@ -3141,41 +3090,38 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // Register 0x080F = 0x000023F2
-    printf("Writing register 0x080F = 0x000023F2...\n");
+    DBG("Writing register 0x080F = 0x000023F2...\n");
     r = cmd_07_14_write_bdm_reg(handle, 0x080F, 0x000023F2);
     if (r != 0) {
         fprintf(stderr, "**FAILED to write register 0x080F!\n");
         return -1;
     }
 
-    //     printf("==> BDM registers configured (0x080E, RAMBAR 0x0C05, 0x080F) with window base 0x28800000\n");
 
     // CRUCIAL: Do a read from 0x2188 BEFORE the first SRAM write!
     // This might "prime" the BDM address mapping
-    printf("Priming BDM address mapping with read from 0x2188...\n");
+    DBG("Priming BDM address mapping with read from 0x2188...\n");
     uint32_t dummy_value;
     r = cmd_07_13(handle, 0x2188, &dummy_value);
     if (r != 0) {
         fprintf(stderr, "Warning: **FAILED to prime BDM with read from 0x2188\n");
     } else {
-    //         printf("==> BDM primed, read 0x%08X from address 0x2188\n", dummy_value);
     }
 
     // Initialize FLASHBAR (Flash base address register)
     // writecontrolreg 0x0C04 0x00000061
-    printf("Initializing FLASHBAR (Flash)...\n");
+    DBG("Initializing FLASHBAR (Flash)...\n");
     r = cmd_write_bdm_reg(handle, 0x0C04, 0x00000061);
     if (r != 0) {
         fprintf(stderr, "**FAILED to initialize FLASHBAR!\n");
         return -1;
     }
-    //     printf("==> FLASHBAR = 0x00000061 (Flash at 0x00000000 enabled)\n");
 
     // System Configuration (CRUCIAL - required before RAM test!)
-    printf("\nConfiguring system registers...\n");
+    DBG("\nConfiguring system registers...\n");
 
     // Read clock configuration register (Line 23 from capture)
-    printf("Reading clock configuration...\n");
+    DBG("Reading clock configuration...\n");
     uint8_t clock_params[] = {0x19, 0x40, 0xFC, 0x0A, 0x00, 0x0A};
     r = cmd_07_11(handle, 0x1940, clock_params[2], clock_params[3], clock_params[4], clock_params[5]);
     if (r != 0) {
@@ -3183,7 +3129,7 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // Read secondary clock register (Line 24)
-    printf("Reading secondary clock config...\n");
+    DBG("Reading secondary clock config...\n");
     uint8_t clock_params2[] = {0x19, 0x40, 0x40, 0x11, 0x00, 0x0A};
     r = cmd_07_11(handle, 0x1940, clock_params2[2], clock_params2[3], clock_params2[4], clock_params2[5]);
     if (r != 0) {
@@ -3191,7 +3137,7 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // Read system configuration register (Line 25)
-    printf("Reading system configuration...\n");
+    DBG("Reading system configuration...\n");
     uint8_t sys_params[] = {0x19, 0x00, 0x40, 0x10, 0x00, 0x74};
     r = cmd_07_11(handle, 0x1900, sys_params[2], sys_params[3], sys_params[4], sys_params[5]);
     if (r != 0) {
@@ -3199,7 +3145,7 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // Write system configuration (Line 26) - CRUCIAL!
-    printf("Writing system configuration...\n");
+    DBG("Writing system configuration...\n");
     uint8_t write_params[] = {0x18, 0x00, 0x40, 0x10, 0x00, 0x74, 0x00, 0x0F};
     r = cmd_07_15(handle, 0x1800, write_params + 2, 6);  // Pass remaining parameters
     if (r != 0) {
@@ -3207,17 +3153,14 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // Poll BDM status after configuration (Line 27)
-    printf("Polling BDM status after config...\n");
+    DBG("Polling BDM status after config...\n");
     r = cmd_07_12(handle, 0xFFFF);
     if (r != 0) {
         fprintf(stderr, "Warning: **FAILED to poll BDM status\n");
     }
 
-    //     printf("==> System configuration complete\n");
-    //     printf("==> Phase 4 complete\n\n");
 
     // Phase 5: RAM Test
-    //     printf("=== Phase 5: RAM Test ===\n");
 
     // CRUCIAL: Use address 0x00002088, NOT 0x20002088!
     // This is in low memory range, not high SRAM range
@@ -3226,14 +3169,14 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     uint32_t test_pattern2 = 0x40000C08;
     uint32_t read_value;
 
-    printf("Writing test pattern 0x%08X to 0x%08X...\n", test_pattern1, test_addr);
+    DBG("Writing test pattern 0x%08X to 0x%08X...\n", test_pattern1, test_addr);
     r = cmd_write_memory_long_addr(handle, test_addr, test_pattern1);
     if (r != 0) {
         fprintf(stderr, "**FAILED to write test pattern 1\n");
         return -1;
     }
 
-    printf("Reading back...\n");
+    DBG("Reading back...\n");
     r = cmd_read_memory_long_addr(handle, test_addr, &read_value);
     if (r != 0) {
         fprintf(stderr, "**FAILED to read back test pattern 1\n");
@@ -3241,14 +3184,13 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     if (read_value != test_pattern1) {
-        fprintf(stderr, "WARNING: RAM test pattern mismatch! Expected 0x%08X, got 0x%08X\n", test_pattern1, read_value);
-        fprintf(stderr, "NOTE: Uses 16-bit addresses for RAM test, we use 32-bit.\n");
-        fprintf(stderr, "This may not be crucial for flash operations. Continuing anyway...\n");
+        DBG("WARNING: RAM test pattern mismatch! Expected 0x%08X, got 0x%08X\n", test_pattern1, read_value);
+        DBG("NOTE: Uses 16-bit addresses for RAM test, we use 32-bit.\n");
+        DBG("This may not be crucial for flash operations. Continuing anyway...\n");
         // Don't fail - RAM test format mismatch is not crucial
     } else {
-    //         printf("==> Test pattern 1 verified\n");
 
-        printf("Writing test pattern 0x%08X...\n", test_pattern2);
+        DBG("Writing test pattern 0x%08X...\n", test_pattern2);
         r = cmd_write_memory_long_addr(handle, test_addr, test_pattern2);
         if (r != 0) {
             fprintf(stderr, "Warning: **FAILED to write test pattern 2\n");
@@ -3257,12 +3199,10 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
             if (r != 0 || read_value != test_pattern2) {
                 fprintf(stderr, "Warning: RAM test 2 **FAILED!\n");
             } else {
-    //                 printf("==> Test pattern 2 verified\n");
             }
         }
     }
 
-    //          printf("==> Phase 5 complete (RAM test attempted)\n\n");
 
     // Phase 6: Final BDM Resume
     r = cmd_07_a2(handle, 0x01);
@@ -3290,11 +3230,11 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // CRUCIAL: 50ms delay after last Enter Mode 0xF8 before memory windows!
-    printf("Waiting 50ms for BDM to settle...\n");
+    DBG("Waiting 50ms for BDM to settle...\n");
     usleep(50000);
 
     // Phase 8: Memory Window Setup (CRUCIAL FOR SRAM ACCESS)
-    printf("Configuring memory windows for SRAM access via short addresses...\n");
+    DBG("Configuring memory windows for SRAM access via short addresses...\n");
 
     r = cmd_07_12(handle, 0xFFFF);
     usleep(309);
@@ -3328,7 +3268,7 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     }
 
     // Verify memory windows by writing test pattern to 0x2088 and reading from 0x2188
-    printf("Verifying memory windows with test write...\n");
+    DBG("Verifying memory windows with test write...\n");
     r = cmd_write_memory_short_addr(handle, 0x2088, 0x200000B8);
     if (r != 0) {
         fprintf(stderr, "Warning: **FAILED to write test pattern to 0x2088\n");
@@ -3339,17 +3279,14 @@ int target_init_full(libusb_device_handle *handle, uint32_t *flash_size_kb) {
     if (r != 0) {
         fprintf(stderr, "Warning: **FAILED to read from 0x2188\n");
     } else {
-        printf("Memory window test: Read 0x%08X from 0x2188\n", verify_val);
+        DBG("Memory window test: Read 0x%08X from 0x2188\n", verify_val);
         if (verify_val == 0x200000B8) {
-    //             printf("==> Memory windows are correctly configured!\n");
         } else {
             fprintf(stderr, "  WARNING: Memory windows may not be working correctly!\n");
             fprintf(stderr, "  Expected 0x200000B8, got 0x%08X\n", verify_val);
         }
     }
 
-    //          printf("==> Phase 8 complete\n\n");
-    //          printf("==> Phase 7 complete\n\n");
 
     // Read Chip Identification Register (CIR) at IPSBAR + 0x11000A
     // CIR contains: PIN (Part ID Number) in bits 15-6, PRN (Part Revision) in bits 5-0

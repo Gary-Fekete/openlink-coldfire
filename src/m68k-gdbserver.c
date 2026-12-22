@@ -113,7 +113,7 @@ static int send_packet(int sock, const char *data) {
         return -1;
     }
 
-    printf("TX: %s\n", packet);
+    DBG("TX: %s\n", packet);
     fflush(stdout);
 
     if (send(sock, packet, pkt_len, 0) != pkt_len) {
@@ -186,7 +186,7 @@ static void init_register_cache(void) {
     if (cmd_0717_read_memory(g_usb_dev, 0x00000000, 8, buffer, sizeof(buffer)) == 0) {
         g_cached_sp = ((uint32_t)buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3];
         g_cached_pc = ((uint32_t)buffer[4] << 24) | (buffer[5] << 16) | (buffer[6] << 8) | buffer[7];
-        printf("Register cache initialized: SP=0x%08X, PC=0x%08X\n", g_cached_sp, g_cached_pc);
+        DBG("Register cache initialized: SP=0x%08X, PC=0x%08X\n", g_cached_sp, g_cached_pc);
         g_registers_initialized = 1;
     }
 }
@@ -224,7 +224,7 @@ static int read_cpu_register(int reg_num, uint32_t *value) {
     if (reg_num == REG_A7) {
         int r = cmd_07_13(g_usb_dev, 0x218F, value);
         if (r != 0 || *value == 0) {
-            printf("A7 read: r=%d, value=0x%08X, using cached=0x%08X\n", r, *value, g_cached_sp);
+            DBG("A7 read: r=%d, value=0x%08X, using cached=0x%08X\n", r, *value, g_cached_sp);
             *value = g_cached_sp;  /* Fall back to cached value */
         }
         return 0;
@@ -852,7 +852,7 @@ static int set_hw_breakpoint(uint32_t addr) {
         return -1;
     }
 
-    printf("Hardware breakpoint %d set at 0x%08X (TDR=0x%08X)\n", slot, addr, tdr_shadow);
+    DBG("Hardware breakpoint %d set at 0x%08X (TDR=0x%08X)\n", slot, addr, tdr_shadow);
     return slot;
 }
 
@@ -879,7 +879,7 @@ static int clear_hw_breakpoint(uint32_t addr) {
     hw_breakpoint_used[slot] = 0;
     update_tdr();
 
-    printf("Hardware breakpoint %d cleared (was at 0x%08X)\n", slot, addr);
+    DBG("Hardware breakpoint %d cleared (was at 0x%08X)\n", slot, addr);
     return 0;
 }
 
@@ -941,7 +941,7 @@ static int set_sw_breakpoint(uint32_t addr) {
     sw_breakpoints[slot].addr = addr;
     sw_breakpoints[slot].original_insn = original;
     sw_breakpoints[slot].active = 1;
-    printf("Software breakpoint set at 0x%08X (original insn: 0x%04X)\n", addr, original);
+    DBG("Software breakpoint set at 0x%08X (original insn: 0x%04X)\n", addr, original);
 
     return 0;
 }
@@ -978,7 +978,7 @@ static int clear_sw_breakpoint(uint32_t addr) {
     }
 
     sw_breakpoints[slot].active = 0;
-    printf("Software breakpoint cleared at 0x%08X (restored insn: 0x%04X)\n", addr, original);
+    DBG("Software breakpoint cleared at 0x%08X (restored insn: 0x%04X)\n", addr, original);
 
     return 0;
 }
@@ -990,7 +990,7 @@ static int check_sw_breakpoint_hit(void) {
 
     for (int i = 0; i < MAX_SW_BREAKPOINTS; i++) {
         if (sw_breakpoints[i].active && sw_breakpoints[i].addr == pc) {
-            printf("Hit software breakpoint at 0x%08X\n", pc);
+            DBG("Hit software breakpoint at 0x%08X\n", pc);
             return 1;
         }
     }
@@ -1056,7 +1056,7 @@ static int set_watchpoint(uint32_t addr, uint32_t length, watchpoint_type_t type
     uint32_t addr_low = addr;
     uint32_t addr_high = addr + length - 1;
 
-    printf("Setting watchpoint: addr=0x%08X-0x%08X, type=%d\n",
+    DBG("Setting watchpoint: addr=0x%08X-0x%08X, type=%d\n",
            addr_low, addr_high, type);
 
     /* Program address bound registers */
@@ -1103,7 +1103,7 @@ static int set_watchpoint(uint32_t addr, uint32_t length, watchpoint_type_t type
         return -1;
     }
 
-    printf("Watchpoint set: 0x%08X-0x%08X (type=%d, TDR=0x%08X)\n",
+    DBG("Watchpoint set: 0x%08X-0x%08X (type=%d, TDR=0x%08X)\n",
            addr_low, addr_high, type, tdr_shadow);
 
     return 0;
@@ -1142,7 +1142,7 @@ static int clear_watchpoint(uint32_t addr, uint32_t length, watchpoint_type_t ty
     update_tdr();
     write_aatr(AATR_DEFAULT);
 
-    printf("Watchpoint cleared at 0x%08X\n", addr);
+    DBG("Watchpoint cleared at 0x%08X\n", addr);
     return 0;
 }
 
@@ -1159,7 +1159,7 @@ static uint32_t check_watchpoint_hit(uint32_t csr, uint32_t pc) {
         }
     }
 
-    printf("Watchpoint triggered at 0x%08X\n", watchpoints[0].addr);
+    DBG("Watchpoint triggered at 0x%08X\n", watchpoints[0].addr);
     return watchpoints[0].addr;
 }
 
@@ -1296,7 +1296,7 @@ static int handle_continue(int sock, const char *data) {
         csr_errors = 0;
 
         if (csr & CSR_STATUS_MASK) {
-            printf("Target halted (CSR=0x%08X)\n", csr);
+            DBG("Target halted (CSR=0x%08X)\n", csr);
             break;
         }
 
@@ -1306,7 +1306,7 @@ static int handle_continue(int sock, const char *data) {
             return -1;
         }
         if (irq > 0) {
-            printf("Interrupt: halting target\n");
+            DBG("Interrupt: halting target\n");
             sig = 2;  /* SIGINT */
             csr = 0;
             break;
@@ -1415,7 +1415,7 @@ static int handle_query(int sock, const char *data) {
         uint32_t addr = strtoul(params, NULL, 16);
         uint32_t length = strtoul(comma + 1, NULL, 16);
 
-        printf("qCRC: addr=0x%08X, length=0x%08X\n", addr, length);
+        DBG("qCRC: addr=0x%08X, length=0x%08X\n", addr, length);
 
         /* Allocate buffer for memory read */
         uint8_t *buffer = malloc(length);
@@ -1431,25 +1431,6 @@ static int handle_query(int sock, const char *data) {
             return send_error(sock, 3);
         }
 
-        /* Debug: show first 32 bytes of read data */
-        printf("qCRC: First 32 bytes read from target:\n");
-        printf("  ");
-        for (int i = 0; i < 32 && i < (int)length; i++) {
-            printf("%02X ", buffer[i]);
-            if ((i + 1) % 16 == 0) printf("\n  ");
-        }
-        printf("\n");
-
-        /* Debug: save full buffer to file for analysis */
-        if (addr == 0 && length == 0x400) {
-            FILE *f = fopen("/tmp/qcrc_buffer.bin", "wb");
-            if (f) {
-                fwrite(buffer, 1, length, f);
-                fclose(f);
-                printf("qCRC: Saved %u bytes to /tmp/qcrc_buffer.bin\n", length);
-            }
-        }
-
         /* Calculate CRC32 using GDB-compatible xcrc32 (init=0xFFFFFFFF) */
         uint32_t crc = xcrc32(buffer, length, 0xFFFFFFFF);
         free(buffer);
@@ -1457,7 +1438,7 @@ static int handle_query(int sock, const char *data) {
         /* Send response: C<crc32> */
         char response[32];
         snprintf(response, sizeof(response), "C%x", crc);
-        printf("qCRC: CRC32=0x%08X\n", crc);
+        DBG("qCRC: CRC32=0x%08X\n", crc);
         return send_packet(sock, response);
     }
     else if (strncmp(data, "C", 1) == 0) {
@@ -1518,7 +1499,7 @@ static int handle_query(int sock, const char *data) {
         }
         cmd_buf[cmd_len] = '\0';
 
-        printf("Monitor command: '%s'\n", cmd_buf);
+        DBG("Monitor command: '%s'\n", cmd_buf);
 
         if (strcmp(cmd_buf, "reset") == 0 || strcmp(cmd_buf, "reset halt") == 0 ||
             strcmp(cmd_buf, "reset run") == 0) {
@@ -1530,7 +1511,7 @@ static int handle_query(int sock, const char *data) {
             uint32_t reset_sp = 0, reset_pc = 0;
             char text[96];
 
-            printf("Monitor %s...\n", cmd_buf);
+            DBG("Monitor %s...\n", cmd_buf);
             fflush(stdout);
 
             if (target_reset_halt(&reset_sp, &reset_pc) != 0) {
@@ -1552,13 +1533,13 @@ static int handle_query(int sock, const char *data) {
         }
         else if (strcmp(cmd_buf, "halt") == 0) {
             /* Halt target */
-            printf("Halting target...\n");
+            DBG("Halting target...\n");
             target_halt();
             return send_monitor_text(sock, "OK\n");
         }
         else if (strcmp(cmd_buf, "go") == 0) {
             /* Resume target execution */
-            printf("Resuming target...\n");
+            DBG("Resuming target...\n");
             if (target_resume() != 0) {
                 return send_monitor_text(sock, "Failed to start the target\n");
             }
@@ -1603,7 +1584,7 @@ static int handle_v_command(int sock, const char *data, int data_len) {
         uint32_t addr = strtoul(params, NULL, 16);
         uint32_t length = strtoul(comma + 1, NULL, 16);
 
-        printf("vFlashErase: addr=0x%08X, length=0x%08X\n", addr, length);
+        DBG("vFlashErase: addr=0x%08X, length=0x%08X\n", addr, length);
 
         /* Validate address range */
         if (addr >= FLASH_SIZE || addr + length > FLASH_SIZE) {
@@ -1655,7 +1636,7 @@ static int handle_v_command(int sock, const char *data, int data_len) {
         memcpy(unescaped, bin_data, bin_len);
         size_t actual_len = rsp_unescape_binary(unescaped, bin_len);
 
-        printf("vFlashWrite: addr=0x%08X, escaped_len=%zu, actual_len=%zu bytes\n",
+        DBG("vFlashWrite: addr=0x%08X, escaped_len=%zu, actual_len=%zu bytes\n",
                addr, bin_len, actual_len);
 
         /* Validate address range */
@@ -1697,7 +1678,7 @@ static int handle_v_command(int sock, const char *data, int data_len) {
     }
     else if (strncmp(data, "FlashDone", 9) == 0) {
         /* Flash done - commit all buffered writes */
-        printf("vFlashDone: Committing flash writes\n");
+        DBG("vFlashDone: Committing flash writes\n");
 
         if (flash_state.write_buffer && flash_state.write_len > 0) {
             /* Program the buffered data */
@@ -1752,7 +1733,7 @@ static int handle_set_breakpoint(int sock, const char *data) {
         kind = strtoul(kind_str + 1, NULL, 16);
     }
 
-    printf("Set breakpoint type %d at 0x%08X (kind=%u)\n", type, addr, kind);
+    DBG("Set breakpoint type %d at 0x%08X (kind=%u)\n", type, addr, kind);
 
     switch (type) {
         case 0:
@@ -1818,7 +1799,7 @@ static int handle_remove_breakpoint(int sock, const char *data) {
         kind = strtoul(kind_str + 1, NULL, 16);
     }
 
-    printf("Remove breakpoint type %d at 0x%08X (kind=%u)\n", type, addr, kind);
+    DBG("Remove breakpoint type %d at 0x%08X (kind=%u)\n", type, addr, kind);
 
     switch (type) {
         case 0:
@@ -1856,7 +1837,7 @@ static int handle_remove_breakpoint(int sock, const char *data) {
 
 /* Process a single GDB RSP command */
 static int process_command(int sock, const char *cmd, int len) {
-    printf("RX: $%.*s#xx\n", len, cmd);
+    DBG("RX: $%.*s#xx\n", len, cmd);
 
     switch (cmd[0]) {
         case 'g':
@@ -1892,12 +1873,12 @@ static int process_command(int sock, const char *cmd, int len) {
             return handle_remove_breakpoint(sock, cmd + 1);
         case 'k':
             /* Kill request: there is no process to kill, so let the board run */
-            printf("Kill request received\n");
+            DBG("Kill request received\n");
             target_release();
             return 0;
         case 'D':
             /* Detach: GDB lets go of the target, which carries on running */
-            printf("Detach request received\n");
+            DBG("Detach request received\n");
             target_release();
             return send_ok(sock);
         default:
@@ -1946,7 +1927,7 @@ static int handle_client(int sock) {
         while (ptr < buf_end) {
             /* Handle interrupt character (Ctrl-C) */
             if (*ptr == 0x03) {
-                printf("Interrupt received\n");
+                DBG("Interrupt received\n");
                 if (!g_target_halted) {
                     target_halt();
                 }
@@ -1961,7 +1942,7 @@ static int handle_client(int sock) {
                 continue;
             }
             if (*ptr == '-') {
-                printf("NACK received - retransmit needed\n");
+                DBG("NACK received - retransmit needed\n");
                 ptr++;
                 continue;
             }
@@ -2147,6 +2128,7 @@ static void print_usage(const char *prog) {
     printf("  --no-run               Leave the target halted after programming\n");
     printf("                         (default: start the new firmware)\n");
     printf("  --base <addr>          Base address for .bin files (default: 0x00000000)\n");
+    printf("  -d, --debug            Print the protocol trace (GDB packets, probe steps)\n");
     printf("  -h, --help             Show this help\n");
     printf("\n");
     printf("Examples:\n");
@@ -2305,6 +2287,8 @@ int main(int argc, char *argv[]) {
             verify = 1;
         } else if (strcmp(argv[i], "--no-run") == 0) {
             run_after_program = 0;
+        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--debug") == 0) {
+            openlink_set_verbose(1);
         } else if (strcmp(argv[i], "--base") == 0) {
             if (i + 1 < argc) {
                 base_addr = strtoul(argv[++i], NULL, 0);

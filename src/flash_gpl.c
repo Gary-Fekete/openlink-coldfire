@@ -62,7 +62,7 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
     }
 
     /* Initialize target SRAM */
-    printf("Flash: Initializing target SRAM...\n");
+    DBG("Flash: Initializing target SRAM...\n");
     int r = sram_init_full(handle);
     if (r != 0) {
         fprintf(stderr, "Flash: Failed to initialize SRAM\n");
@@ -71,7 +71,7 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
     }
 
     /* Load flashloader ELF */
-    printf("Flash: Loading %s...\n", state->flashloader_path);
+    DBG("Flash: Loading %s...\n", state->flashloader_path);
     simple_flash_state_t *sstate = (simple_flash_state_t *)state->loader_state;
     r = simple_flash_init(handle, state->flashloader_path, sstate);
     if (r != 0) {
@@ -80,11 +80,11 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
         return -1;
     }
 
-    printf("Flash: Flashloader loaded (entry=0x%08X, size=%u bytes)\n",
+    DBG("Flash: Flashloader loaded (entry=0x%08X, size=%u bytes)\n",
            sstate->elf.entry_point, sstate->elf.data_size);
 
     /* Run init operation (Op 0) */
-    printf("Flash: Initializing flash module...\n");
+    DBG("Flash: Initializing flash module...\n");
     fflush(stdout);
     uint32_t result;
     r = simple_flash_run_op(handle, sstate, FLASH_OP_INIT, 0, 0, &result);
@@ -95,7 +95,7 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
     }
 
     state->initialized = 1;
-    printf("Flash: Initialized successfully\n");
+    DBG("Flash: Initialized successfully\n");
     return 0;
 }
 
@@ -157,7 +157,7 @@ int gpl_flash_erase_sector(gpl_flash_state_t *state, int sector_num)
     }
 
     uint32_t sector_addr = sector_num * FLASH_SECTOR_SIZE;
-    printf("Flash: Erasing sector %d (0x%08X)...\n", sector_num, sector_addr);
+    DBG("Flash: Erasing sector %d (0x%08X)...\n", sector_num, sector_addr);
 
     simple_flash_state_t *sstate = (simple_flash_state_t *)state->loader_state;
     int r = simple_flash_erase_sector(state->usb_handle, sstate, sector_addr);
@@ -167,7 +167,7 @@ int gpl_flash_erase_sector(gpl_flash_state_t *state, int sector_num)
     }
 
     state->erased_sectors[sector_num] = 1;
-    printf("Flash: Sector %d erased\n", sector_num);
+    DBG("Flash: Sector %d erased\n", sector_num);
     return 0;
 }
 
@@ -354,7 +354,7 @@ int gpl_flash_program_binary(gpl_flash_state_t *state, const uint8_t *data,
         return -1;
     }
 
-    printf("Flash: Programming %u bytes at 0x%08X\n", length, base_addr);
+    DBG("Flash: Programming %u bytes at 0x%08X\n", length, base_addr);
 
     /* Erase required sectors */
     int r = gpl_flash_erase_range(state, base_addr, length);

@@ -208,7 +208,7 @@ int elf_load_file(const char *filename, elf_info_t *info) {
     info->load_addr = min_addr;
     info->data_size = total_size;
 
-    printf("ELF: Memory range 0x%08X - 0x%08X (%u bytes)\n",
+    DBG("ELF: Memory range 0x%08X - 0x%08X (%u bytes)\n",
            min_addr, max_addr, total_size);
 
     /* Second pass: load section data */
@@ -228,7 +228,7 @@ int elf_load_file(const char *filename, elf_info_t *info) {
         uint32_t sh_size = be32_to_host(shdr.sh_size);
 
         if (sh_type == SHT_PROGBITS && (sh_flags & SHF_ALLOC) && sh_size > 0) {
-            printf("ELF: Loading section at VMA 0x%08X, file offset 0x%X, size %u\n",
+            DBG("ELF: Loading section at VMA 0x%08X, file offset 0x%X, size %u\n",
                    sh_addr, sh_offset, sh_size);
 
             /* Read section data to correct offset in buffer */
@@ -246,7 +246,7 @@ int elf_load_file(const char *filename, elf_info_t *info) {
         }
     }
 
-    printf("ELF: Loaded %u bytes total, entry point 0x%08X\n",
+    DBG("ELF: Loaded %u bytes total, entry point 0x%08X\n",
            info->data_size, info->entry_point);
 
     result = 0;
@@ -267,7 +267,7 @@ int elf_upload_to_target(libusb_device_handle *handle, const elf_info_t *info) {
         return -1;
     }
 
-    printf("ELF: Uploading %u bytes to target at 0x%08X using cmd_07_19...\n",
+    DBG("ELF: Uploading %u bytes to target at 0x%08X using cmd_07_19...\n",
            info->data_size, info->load_addr);
 
     /* Use cmd_07_19 for flashloader upload - this is the proven working method.
@@ -301,7 +301,7 @@ int elf_upload_to_target(libusb_device_handle *handle, const elf_info_t *info) {
         }
     }
 
-    printf("ELF: Upload complete (%u words)\n", num_words);
+    DBG("ELF: Upload complete (%u words)\n", num_words);
 
     /* Brief pause to let the target process the upload */
     usleep(50000);
@@ -315,7 +315,7 @@ int elf_upload_to_target(libusb_device_handle *handle, const elf_info_t *info) {
     if (verify_ret != 0) {
         fprintf(stderr, "ELF: WARNING - Verification read failed\n");
     } else {
-        printf("ELF: Verify first word at 0x%08X: read=0x%08X, expected=0x%08X\n",
+        DBG("ELF: Verify first word at 0x%08X: read=0x%08X, expected=0x%08X\n",
                info->load_addr, verify_code, expected);
 
         if (verify_code != expected) {
@@ -350,7 +350,7 @@ static int wait_for_flashloader_halt(libusb_device_handle *handle, int timeout_s
             return -1;
         }
 
-        printf("Flash: [%d/%d sec] CSR=0x%08X %s\n", i+1, timeout_sec, csr,
+        DBG("Flash: [%d/%d sec] CSR=0x%08X %s\n", i+1, timeout_sec, csr,
                (csr & 0x00004000) ? "HALTED" : "running");
         fflush(stdout);
 
@@ -378,7 +378,7 @@ int simple_flash_init(libusb_device_handle *handle, const char *elf_path,
         return -1;
     }
 
-    printf("Flash: Loaded flashloader ELF (entry 0x%08X)\n", state->elf.entry_point);
+    DBG("Flash: Loaded flashloader ELF (entry 0x%08X)\n", state->elf.entry_point);
     return 0;
 }
 
@@ -393,7 +393,7 @@ int simple_flash_run_op(libusb_device_handle *handle, simple_flash_state_t *stat
 
     /* Upload flashloader if not already done */
     if (!state->loaded) {
-        printf("Flash: Uploading flashloader to target...\n");
+        DBG("Flash: Uploading flashloader to target...\n");
 
         /* Setup memory windows (required for SRAM writes) */
         cmd_07_10(handle, 0x2D80);
@@ -420,7 +420,7 @@ int simple_flash_run_op(libusb_device_handle *handle, simple_flash_state_t *stat
      *
      * Using cmd_07_19 which is proven to work (same as test_flash_program.c)
      */
-    printf("Flash: Writing params via cmd_07_19: op=%u, addr=0x%08X, len=%u\n", operation, flash_addr, length);
+    DBG("Flash: Writing params via cmd_07_19: op=%u, addr=0x%08X, len=%u\n", operation, flash_addr, length);
     fflush(stdout);
 
     cmd_07_19(handle, FLASHLOADER_PARAM_OPERATION, operation);
@@ -436,7 +436,7 @@ int simple_flash_run_op(libusb_device_handle *handle, simple_flash_state_t *stat
     cmd_071b_read_sram_longword(handle, FLASHLOADER_PARAM_OPERATION, &verify_op);
     cmd_071b_read_sram_longword(handle, FLASHLOADER_PARAM_FLASH_ADDR, &verify_addr);
     cmd_071b_read_sram_longword(handle, FLASHLOADER_PARAM_LENGTH, &verify_len);
-    printf("Flash: Verify readback: op=%u, addr=0x%08X, len=%u\n", verify_op, verify_addr, verify_len);
+    DBG("Flash: Verify readback: op=%u, addr=0x%08X, len=%u\n", verify_op, verify_addr, verify_len);
     fflush(stdout);
     if (verify_op != operation || verify_addr != flash_addr || verify_len != length) {
         printf("Flash: WARNING - Parameters did NOT persist to SRAM!\n");
@@ -495,7 +495,7 @@ int simple_flash_run_op(libusb_device_handle *handle, simple_flash_state_t *stat
     /* Debug: Read back status */
     uint32_t dbg_status;
     cmd_071b_read_sram_longword(handle, FLASHLOADER_PARAM_STATUS, &dbg_status);
-    printf("Flash: op=%u completed, result=0x%08X, CFMUSTAT=0x%02X\n",
+    DBG("Flash: op=%u completed, result=0x%08X, CFMUSTAT=0x%02X\n",
            operation, *result, dbg_status);
     fflush(stdout);
 
@@ -511,7 +511,7 @@ int simple_flash_erase_sector(libusb_device_handle *handle, simple_flash_state_t
     uint32_t result;
     int r;
 
-    printf("Flash: Erasing sector at 0x%08X\n", sector_addr);
+    DBG("Flash: Erasing sector at 0x%08X\n", sector_addr);
 
     /* Initialize flash module if needed */
     if (!state->initialized) {
@@ -521,7 +521,7 @@ int simple_flash_erase_sector(libusb_device_handle *handle, simple_flash_state_t
             return -1;
         }
         state->initialized = 1;
-        printf("Flash: Module initialized\n");
+        DBG("Flash: Module initialized\n");
     }
 
     /* Sector erase */
@@ -535,7 +535,7 @@ int simple_flash_erase_sector(libusb_device_handle *handle, simple_flash_state_t
         return -1;
     }
 
-    printf("Flash: Sector erased successfully\n");
+    DBG("Flash: Sector erased successfully\n");
     return 0;
 }
 
@@ -549,7 +549,7 @@ int simple_flash_program(libusb_device_handle *handle, simple_flash_state_t *sta
         return -1;
     }
 
-    printf("Flash: Programming %u bytes at 0x%08X\n", length, flash_addr);
+    DBG("Flash: Programming %u bytes at 0x%08X\n", length, flash_addr);
 
     /* Initialize flash module if needed */
     if (!state->initialized) {
@@ -631,7 +631,7 @@ int simple_flash_mass_erase(libusb_device_handle *handle, simple_flash_state_t *
     uint32_t result;
     int r;
 
-    printf("Flash: Mass erasing entire flash...\n");
+    DBG("Flash: Mass erasing entire flash...\n");
 
     /* Initialize flash module if needed */
     if (!state->initialized) {
@@ -641,7 +641,7 @@ int simple_flash_mass_erase(libusb_device_handle *handle, simple_flash_state_t *
             return -1;
         }
         state->initialized = 1;
-        printf("Flash: Module initialized\n");
+        DBG("Flash: Module initialized\n");
     }
 
     /* Mass erase */
@@ -655,7 +655,7 @@ int simple_flash_mass_erase(libusb_device_handle *handle, simple_flash_state_t *
         return -1;
     }
 
-    printf("Flash: Mass erase complete\n");
+    DBG("Flash: Mass erase complete\n");
     return 0;
 }
 

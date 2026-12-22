@@ -9,9 +9,14 @@
 #define ENDPOINT_OUT 0x02
 
 // Global verbosity flag - set to 0 for quiet operation, 1 for verbose debug output
-// Default is 0 (quiet). Call openlink_set_verbose(1) to enable debug output.
+// Default is 0 (quiet). Call openlink_set_verbose(1) to enable debug output
+// (the server does this for -d / --debug).
 extern int g_openlink_verbose;
 void openlink_set_verbose(int level);
+
+// Trace output: protocol steps, packets and per-request detail. Printed only
+// in debug mode; results, progress and errors use printf/fprintf directly.
+#define DBG(...) do { if (g_openlink_verbose) printf(__VA_ARGS__); } while (0)
 
 // Function Prototypes
 void print_hex(unsigned char* data, int size);
