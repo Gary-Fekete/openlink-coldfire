@@ -143,19 +143,6 @@ static int hex_to_nibble(char c) {
     return -1;
 }
 
-/* Convert hex string to bytes */
-static int hex_to_bytes(const char *hex, uint8_t *bytes, int max_bytes) {
-    int i = 0;
-    while (hex[0] && hex[1] && i < max_bytes) {
-        int hi = hex_to_nibble(hex[0]);
-        int lo = hex_to_nibble(hex[1]);
-        if (hi < 0 || lo < 0) break;
-        bytes[i++] = (hi << 4) | lo;
-        hex += 2;
-    }
-    return i;
-}
-
 /* Convert bytes to hex string */
 static void bytes_to_hex(const uint8_t *bytes, int len, char *hex) {
     for (int i = 0; i < len; i++) {
@@ -368,7 +355,7 @@ static int handle_read_register(int sock, const char *data) {
 
 /* Handle 'P' - write single register */
 static int handle_write_register(int sock, const char *data) {
-    char *eq = strchr(data, '=');
+    const char *eq = strchr(data, '=');
     if (!eq) {
         return send_error(sock, 1);
     }
@@ -433,7 +420,7 @@ static int target_read_memory(uint32_t addr, uint8_t *buf, uint32_t len) {
 }
 
 static int handle_read_memory(int sock, const char *data) {
-    char *comma = strchr(data, ',');
+    const char *comma = strchr(data, ',');
     if (!comma) {
         return send_error(sock, 1);
     }
@@ -476,8 +463,8 @@ static int handle_read_memory(int sock, const char *data) {
 
 /* Handle 'M' - write memory */
 static int handle_write_memory(int sock, const char *data) {
-    char *comma = strchr(data, ',');
-    char *colon = strchr(data, ':');
+    const char *comma = strchr(data, ',');
+    const char *colon = strchr(data, ':');
     if (!comma || !colon) {
         return send_error(sock, 1);
     }
@@ -653,20 +640,6 @@ static int write_csr(uint32_t value) {
     return cmd_07_12(g_usb_dev, 0xFFFF);
 }
 
-/* Wait for target to halt with timeout */
-static int wait_for_halt(int timeout_ms) {
-    int elapsed = 0;
-    while (elapsed < timeout_ms) {
-        uint8_t is_frozen = 0;
-        if (cmd_bdm_freeze(g_usb_dev, &is_frozen) == 0 && is_frozen) {
-            return 0; /* Halted */
-        }
-        usleep(1000); /* 1ms */
-        elapsed++;
-    }
-    return -1; /* Timeout */
-}
-
 /*
  * Run control.
  *
@@ -786,29 +759,8 @@ static int write_pbr(int index, uint32_t addr) {
     return cmd_07_12(g_usb_dev, 0xFFFF);
 }
 
-/* Read from a PC Breakpoint Register
- * Try using cmd_07_13 with combined window+register format
- */
-/* NOTE: PBR registers are WRITE-ONLY from the programming model.
- * This function is kept for reference but will return stale/garbage values.
- * Do NOT rely on this for verification - use the hw_breakpoints[] shadow instead.
- */
-static int read_pbr(int index, uint32_t *addr) {
-    (void)index;
-    (void)addr;
-    /* PBR registers are write-only - cannot read back */
-    return -1;
-}
-
-/* NOTE: TDR is WRITE-ONLY from the programming model.
- * This function is kept for reference but will return stale/garbage values.
- * Do NOT rely on this - use the tdr_shadow global instead.
- */
-static int read_tdr(uint32_t *value) {
-    (void)value;
-    /* TDR is write-only - cannot read back */
-    return -1;
-}
+/* NOTE: the PBR registers and TDR are WRITE-ONLY from the programming
+ * model. Use the hw_breakpoints[] and tdr_shadow copies instead. */
 
 /* Write the Trigger Definition Register
  * TDR is at DRc=0x07 in debug register space
@@ -1084,16 +1036,6 @@ static int write_aatr(uint32_t value) {
     int r = cmd_07_14_write_debug_reg(g_usb_dev, DEBUG_REG_AATR, value);
     if (r != 0) return r;
     return cmd_07_12(g_usb_dev, 0xFFFF);
-}
-
-/* Read Address Bound Low Register */
-static int read_ablr(uint32_t *addr) {
-    return cmd_07_13(g_usb_dev, ABLR_READ, addr);
-}
-
-/* Read Address Bound High Register */
-static int read_abhr(uint32_t *addr) {
-    return cmd_07_13(g_usb_dev, ABHR_READ, addr);
 }
 
 /* Set a watchpoint (data breakpoint) at the given address range
@@ -1465,7 +1407,7 @@ static int handle_query(int sock, const char *data) {
          * Response: C<crc32>
          */
         const char *params = data + 4;
-        char *comma = strchr(params, ',');
+        const char *comma = strchr(params, ',');
         if (!comma) {
             return send_error(sock, 1);
         }
@@ -1653,7 +1595,7 @@ static int handle_v_command(int sock, const char *data, int data_len) {
          * Format: vFlashErase:XXXXXXXX,YYYYYYYY
          */
         const char *params = data + 11;
-        char *comma = strchr(params, ',');
+        const char *comma = strchr(params, ',');
         if (!comma) {
             return send_error(sock, 1);
         }
@@ -1684,7 +1626,7 @@ static int handle_v_command(int sock, const char *data, int data_len) {
          * Binary data uses RSP escaping: 0x7d followed by (byte XOR 0x20)
          */
         const char *params = data + 11;
-        char *colon = strchr(params, ':');
+        const char *colon = strchr(params, ':');
         if (!colon) {
             return send_error(sock, 1);
         }

@@ -71,21 +71,8 @@ int send_bb_command(libusb_device_handle *handle, unsigned char *cmd_data, int c
 int send_aa_command(libusb_device_handle *handle, unsigned char *cmd_data, int cmd_len, const char *cmd_name) {
     int r;
     int sent_length;
-    static int usb_send_counter = 0;
-
-    // Verbose debug output disabled for cleaner output
-    // printf("\n[USB_SEND #%d] About to call libusb_bulk_transfer for '%s'\n", usb_send_counter, cmd_name);
-    // printf("[USB_SEND #%d] Command: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-    //        usb_send_counter,
-    //        cmd_data[0], cmd_data[1], cmd_data[2], cmd_data[3],
-    //        cmd_data[4], cmd_data[5], cmd_data[6], cmd_data[7],
-    //        cmd_data[8], cmd_data[9]);
 
     r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
-
-    // printf("[USB_SEND #%d] libusb_bulk_transfer returned: %d (%s)\n",
-    //        usb_send_counter, r, r == 0 ? "SUCCESS" : libusb_error_name(r));
-    usb_send_counter++;
 
     if (r != 0) {
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
@@ -2141,9 +2128,6 @@ int sram_validation_sequence(libusb_device_handle *handle) {
             fprintf(stderr, "   **FAILED to verify 0x200000B8\n");
             return -1;
         }
-        uint32_t param_value = ((uint32_t)verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
-                               (verify_buffer[2] << 8) | verify_buffer[3];
-    //         printf("  Parameter value: 0x%08X\n", param_value);
 
         // Read register 0x2D80
         r = cmd_07_13(handle, 0x2D80, &reg_value);
