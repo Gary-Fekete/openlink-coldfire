@@ -86,7 +86,22 @@ static void clear_debug_triggers(void);
 /* Signal handler for clean shutdown */
 static void signal_handler(int sig) {
     (void)sig;
-    printf("\nShutting down...\n");
+
+    if (!g_running) {
+        /* Second request: the first has not got through, most likely
+         * because a USB transfer is still waiting for the probe. Leave
+         * now; the target stays in whatever state it is in. */
+        static const char forced[] = "\nForced exit\n";
+        if (write(STDERR_FILENO, forced, sizeof(forced) - 1) < 0) {
+            /* nothing more can be done from a signal handler */
+        }
+        _exit(130);
+    }
+
+    static const char msg[] = "\nShutting down...\n";
+    if (write(STDOUT_FILENO, msg, sizeof(msg) - 1) < 0) {
+        /* nothing more can be done from a signal handler */
+    }
     g_running = 0;
 }
 
@@ -411,7 +426,14 @@ static int target_read_memory(uint32_t addr, uint8_t *buf, uint32_t len) {
 
         if (cmd_0717_read_memory(g_usb_dev, base, (uint16_t)rd,
                                  tmp, (int)sizeof(tmp)) != 0) {
-            return -1;
+            /* A failed command leaves the reply stream out of step; the
+             * transfer layer resynchronises before the next command, so
+             * one retry gets past a transient error. */
+            if (openlink_probe_dead() ||
+                cmd_0717_read_memory(g_usb_dev, base, (uint16_t)rd,
+                                     tmp, (int)sizeof(tmp)) != 0) {
+                return -1;
+            }
         }
         memcpy(buf + done, tmp + skip, span - skip);
         done += span - skip;
@@ -1893,6 +1915,12 @@ static int handle_client(int sock) {
     int buf_pos = 0;
 
     while (g_running) {
+        if (openlink_probe_dead()) {
+            fprintf(stderr, "The probe is gone; closing the GDB connection and shutting down\n");
+            g_running = 0;
+            break;
+        }
+
         /* Use select() with timeout to allow checking g_running */
         fd_set readfds;
         struct timeval tv;
@@ -2431,5 +2459,5 @@ int main(int argc, char *argv[]) {
 
     cleanup();
     printf("Goodbye!\n");
-    return 0;
+    return openlink_probe_dead() ? 1 : 0;  /* losing the probe is a failure */
 }

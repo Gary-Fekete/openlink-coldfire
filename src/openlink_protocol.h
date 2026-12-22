@@ -14,6 +14,10 @@
 extern int g_openlink_verbose;
 void openlink_set_verbose(int level);
 
+// Returns 1 once the probe has stopped answering. From then on every USB
+// command fails at once; the server has to be restarted.
+int openlink_probe_dead(void);
+
 // Trace output: protocol steps, packets and per-request detail. Printed only
 // in debug mode; results, progress and errors use printf/fprintf directly.
 #define DBG(...) do { if (g_openlink_verbose) printf(__VA_ARGS__); } while (0)

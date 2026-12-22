@@ -19,6 +19,113 @@ void openlink_set_verbose(int level) {
 // Note: Not static - externally visible for test programs
 unsigned char g_cmd_buffer[256] = {0};
 
+/*
+ * USB transfer layer.
+ *
+ * Every transfer to and from the probe goes through usb_xfer(), which adds
+ * what the plain libusb call lacks here:
+ *
+ * - No infinite waits. A call that asks for no timeout gets
+ *   USB_DEFAULT_TIMEOUT_MS, so a probe that stops answering cannot block
+ *   the server for ever.
+ * - Resynchronisation. The protocol is strict command/reply. When a command
+ *   fails (timeout, short or malformed reply), its reply may still arrive
+ *   later and would be taken as the reply to the next command, leaving
+ *   every later reply one step out. After a failure, the next command
+ *   first discards whatever is waiting on the IN endpoint.
+ * - Fail fast. After USB_MAX_FAILED_COMMANDS commands in a row get no
+ *   transfer through, the probe is treated as gone and further transfers
+ *   fail at once, so shutting down does not wait out a timeout per command.
+ */
+#define USB_DEFAULT_TIMEOUT_MS   5000
+#define USB_DRAIN_TIMEOUT_MS     50
+#define USB_DRAIN_MAX_PACKETS    32
+#define USB_MAX_FAILED_COMMANDS  2
+
+/* Starts at 1: a server that was killed mid-command may have left a reply queued */
+static int g_usb_resync_needed = 1;    /* a command failed; stale replies may be queued */
+static int g_usb_failed_commands = 0;  /* commands in a row with a failed transfer */
+static int g_usb_dead = 0;             /* the probe has stopped answering */
+
+int openlink_probe_dead(void) {
+    return g_usb_dead;
+}
+
+/* A command did not complete properly: its reply may be late or lost */
+static void usb_mark_out_of_sync(void) {
+    g_usb_resync_needed = 1;
+}
+
+/* Discard replies left over from a failed command */
+static void usb_drain(libusb_device_handle *handle) {
+    unsigned char stale[256];
+    int discarded = 0;
+
+    for (int i = 0; i < USB_DRAIN_MAX_PACKETS; i++) {
+        int got = 0;
+        int r = libusb_bulk_transfer(handle, ENDPOINT_IN, stale, sizeof(stale), &got,
+                                     USB_DRAIN_TIMEOUT_MS);
+        if (r == LIBUSB_ERROR_PIPE) {
+            libusb_clear_halt(handle, ENDPOINT_IN);
+            break;
+        }
+        if (r != 0) {
+            break;  /* timeout: nothing more is waiting */
+        }
+        discarded++;
+    }
+
+    if (discarded > 0) {
+        fprintf(stderr, "USB: discarded %d stale repl%s left in the probe\n",
+                discarded, discarded == 1 ? "y" : "ies");
+    }
+}
+
+static int usb_xfer(libusb_device_handle *handle, unsigned char endpoint,
+                    unsigned char *data, int length, int *transferred,
+                    unsigned int timeout_ms) {
+    if (g_usb_dead) {
+        if (transferred) *transferred = 0;
+        return LIBUSB_ERROR_NO_DEVICE;
+    }
+    if (timeout_ms == 0) {
+        timeout_ms = USB_DEFAULT_TIMEOUT_MS;
+    }
+
+    int is_out = !(endpoint & LIBUSB_ENDPOINT_IN);
+
+    /* An OUT transfer starts a new command: get back in step first */
+    if (is_out && g_usb_resync_needed) {
+        usb_drain(handle);
+        g_usb_resync_needed = 0;
+    }
+
+    int r = libusb_bulk_transfer(handle, endpoint, data, length, transferred, timeout_ms);
+    if (r == 0) {
+        if (!is_out) {
+            g_usb_failed_commands = 0;  /* a reply arrived: the probe is alive */
+        }
+        return 0;
+    }
+
+    g_usb_resync_needed = 1;
+    if (r == LIBUSB_ERROR_PIPE) {
+        libusb_clear_halt(handle, endpoint);
+    }
+
+    /* Short polling timeouts are not a sign of a dead probe; a command that
+     * cannot be sent, or a reply that never comes, is. */
+    if (r == LIBUSB_ERROR_NO_DEVICE || is_out || timeout_ms >= 1000) {
+        if (r == LIBUSB_ERROR_NO_DEVICE || ++g_usb_failed_commands >= USB_MAX_FAILED_COMMANDS) {
+            g_usb_dead = 1;
+            fprintf(stderr, "USB: the probe is not responding (%s). Giving up on it: "
+                            "reconnect the probe or power-cycle the board, then restart.\n",
+                    libusb_error_name(r));
+        }
+    }
+    return r;
+}
+
 int usb_reset(libusb_device_handle *dev) {
     int r = libusb_reset_device(dev);
     if (r < 0) {
@@ -56,7 +163,7 @@ int send_bb_command(libusb_device_handle *handle, unsigned char *cmd_data, int c
     int sent_length;
 
     if (g_openlink_verbose) printf("\nSending '%s' command...\n", cmd_name);
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
         return -1;
@@ -72,7 +179,7 @@ int send_aa_command(libusb_device_handle *handle, unsigned char *cmd_data, int c
     int r;
     int sent_length;
 
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
 
     if (r != 0) {
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
@@ -82,7 +189,7 @@ int send_aa_command(libusb_device_handle *handle, unsigned char *cmd_data, int c
     // Only expect a response for aa 55 commands
     unsigned char response_buffer[256];
     int actual_response_len;
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, response_buffer, 256, &actual_response_len, 10000); // 10 second timeout
+    r = usb_xfer(handle, ENDPOINT_IN, response_buffer, 256, &actual_response_len, 10000); // 10 second timeout
     if (r < 0) {
         fprintf(stderr, "Error receiving response to %s command: %s\n", cmd_name, libusb_error_name(r));
         return -1;
@@ -110,7 +217,7 @@ int send_aa_command_no_response(libusb_device_handle *handle, unsigned char *cmd
     int sent_length;
 
     if (g_openlink_verbose) printf("\nSending '%s' command (no response expected)...\n", cmd_name);
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd_data, cmd_len, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
         return -1;
@@ -130,6 +237,9 @@ int send_aa_command_no_response(libusb_device_handle *handle, unsigned char *cmd
 // Returns: 0 on success, -1 on error
 // If successful, sets *response_type to 0x9966 or 0x88a5
 int validate_response(unsigned char *buffer, int length, int min_length, uint16_t *response_type) {
+    /* Any failure below means the reply was not the one expected */
+    usb_mark_out_of_sync();
+
     if (length < min_length) {
         fprintf(stderr, "Response too short: %d bytes (expected at least %d)\n", length, min_length);
         return -1;
@@ -140,6 +250,7 @@ int validate_response(unsigned char *buffer, int length, int min_length, uint16_
         // Verify status byte (offset 4) is 0xee (success)
         if (length >= 5 && buffer[4] == 0xee) {
             if (response_type) *response_type = 0x9966;
+            g_usb_resync_needed = 0;
             return 0;
         } else if (length >= 5) {
             fprintf(stderr, "Standard response (99 66) with error status: 0x%02x\n", buffer[4]);
@@ -152,6 +263,7 @@ int validate_response(unsigned char *buffer, int length, int min_length, uint16_
         // Verify status byte (offset 4) is 0xee (success)
         if (length >= 5 && buffer[4] == 0xee) {
             if (response_type) *response_type = 0x88a5;
+            g_usb_resync_needed = 0;
             return 0;
         } else if (length >= 5) {
             fprintf(stderr, "Memory read response (88 a5) with error status: 0x%02x\n", buffer[4]);
@@ -214,7 +326,7 @@ int cmd_read_memory_byte_addr(libusb_device_handle *handle, uint32_t addr, uint8
     int r;
     int sent_length;
     if (g_openlink_verbose) printf("\nSending 'Read Memory Byte' command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending Read Memory Byte command: %s\n", libusb_error_name(r));
         return -1;
@@ -227,7 +339,7 @@ int cmd_read_memory_byte_addr(libusb_device_handle *handle, uint32_t addr, uint8
     // Receive response BACK INTO g_cmd_buffer
     int actual_response_len;
     if (g_openlink_verbose) printf("\nReceiving response to Read Memory Byte command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
+    r = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
     if (r < 0) {
         fprintf(stderr, "Error receiving response to Read Memory Byte command: %s\n", libusb_error_name(r));
         return -1;
@@ -296,7 +408,7 @@ int cmd_read_memory_word_addr(libusb_device_handle *handle, uint32_t addr, uint1
     int r;
     int sent_length;
     if (g_openlink_verbose) printf("\nSending 'Read Memory Word' command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending Read Memory Word command: %s\n", libusb_error_name(r));
         return -1;
@@ -309,7 +421,7 @@ int cmd_read_memory_word_addr(libusb_device_handle *handle, uint32_t addr, uint1
     // Receive response BACK INTO g_cmd_buffer
     int actual_response_len;
     if (g_openlink_verbose) printf("\nReceiving response to Read Memory Word command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
+    r = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
     if (r < 0) {
         fprintf(stderr, "Error receiving response to Read Memory Word command: %s\n", libusb_error_name(r));
         return -1;
@@ -441,7 +553,7 @@ int cmd_read_memory_long_addr(libusb_device_handle *handle, uint32_t addr, uint3
     int r;
     int sent_length;
     if (g_openlink_verbose) printf("\nSending 'Read Memory Long' command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending Read Memory Long command: %s\n", libusb_error_name(r));
         return -1;
@@ -454,7 +566,7 @@ int cmd_read_memory_long_addr(libusb_device_handle *handle, uint32_t addr, uint3
     // Receive response BACK INTO g_cmd_buffer
     int actual_response_len;
     if (g_openlink_verbose) printf("\nReceiving response to Read Memory Long command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
+    r = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
     if (r < 0) {
         fprintf(stderr, "Error receiving response to Read Memory Long command: %s\n", libusb_error_name(r));
         return -1;
@@ -536,7 +648,7 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
         DBG("\nSending 'Read Memory (cmd_0717)' command...\n");
         DBG("  Address: 0x%08X, Length: %d bytes (requesting %d raw)\n", addr, length, request_length);
     }
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending cmd_0717: %s\n", libusb_error_name(r));
         return -1;
@@ -549,7 +661,7 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
 
     // Read first packet
     int actual_response_len;
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
+    r = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
     if (r < 0) {
         fprintf(stderr, "Error receiving response to cmd_0717: %s\n", libusb_error_name(r));
         return -1;
@@ -558,6 +670,7 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
 
     // Parse response length from header (bytes 2-3, big-endian)
     if (actual_response_len < 4) {
+        usb_mark_out_of_sync();
         fprintf(stderr, "Response too short to parse header: %d bytes\n", actual_response_len);
         return -1;
     }
@@ -575,7 +688,7 @@ int cmd_0717_read_memory(libusb_device_handle *handle, uint32_t addr, uint16_t l
         if (remaining_space <= 0) break;
 
         int chunk_len;
-        r = libusb_bulk_transfer(handle, ENDPOINT_IN,
+        r = usb_xfer(handle, ENDPOINT_IN,
                                  g_cmd_buffer + total_received,
                                  remaining_space, &chunk_len, 10000);
         if (r < 0) {
@@ -692,7 +805,7 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
         DBG("\nSending 'Read/Verify (cmd_071b)' command...\n");
         DBG("  Address: 0x%08X, Length: %d bytes\n", addr, length);
     }
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending cmd_071b: %s\n", libusb_error_name(r));
         return -1;
@@ -705,7 +818,7 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
 
     // Read first packet
     int actual_response_len;
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
+    r = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 10000);
     if (r < 0) {
         fprintf(stderr, "Error receiving response to cmd_071b: %s\n", libusb_error_name(r));
         return -1;
@@ -714,6 +827,7 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
 
     // Parse response length from header (bytes 2-3, big-endian)
     if (actual_response_len < 4) {
+        usb_mark_out_of_sync();
         fprintf(stderr, "Response too short to parse header: %d bytes\n", actual_response_len);
         return -1;
     }
@@ -731,7 +845,7 @@ int cmd_071b(libusb_device_handle *handle, uint32_t addr, uint16_t length,
         if (remaining_space <= 0) break;
 
         int chunk_len;
-        r = libusb_bulk_transfer(handle, ENDPOINT_IN,
+        r = usb_xfer(handle, ENDPOINT_IN,
                                  g_cmd_buffer + total_received,
                                  remaining_space, &chunk_len, 10000);
         if (r < 0) {
@@ -887,7 +1001,7 @@ int cmd_download_block_chunk(libusb_device_handle *handle, uint32_t address, uns
     int sent_length;
 
     if (g_openlink_verbose) printf("\nSending '%s' command...\n", cmd_name);
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, total_size, &sent_length, 5000);  // 5 second timeout
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, total_size, &sent_length, 5000);  // 5 second timeout
     if (r != 0) {
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
         free(cmd);
@@ -965,7 +1079,7 @@ int cmd_download_block_single(libusb_device_handle *handle, uint32_t address, un
     int sent_length;
 
     if (g_openlink_verbose) printf("\nSending '%s' command...\n", cmd_name);
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, total_size, &sent_length, 5000);  // 5 second timeout for large transfer
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, total_size, &sent_length, 5000);  // 5 second timeout for large transfer
     if (r != 0) {
         fprintf(stderr, "Error sending %s command: %s\n", cmd_name, libusb_error_name(r));
         free(cmd);
@@ -985,7 +1099,7 @@ int cmd_download_block_single(libusb_device_handle *handle, uint32_t address, un
     unsigned char response[256];
     int recv_length;
 
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, response, sizeof(response), &recv_length, 5000);
+    r = usb_xfer(handle, ENDPOINT_IN, response, sizeof(response), &recv_length, 5000);
     if (r != 0) {
         fprintf(stderr, "Error reading bb 66 response: %s\n", libusb_error_name(r));
         return -1;
@@ -994,6 +1108,7 @@ int cmd_download_block_single(libusb_device_handle *handle, uint32_t address, un
     // Verify response (should be 99 66 00 03 ee)
     if (recv_length >= 5 && response[0] == 0x99 && response[1] == 0x66 && response[4] == 0xee) {
     } else {
+        usb_mark_out_of_sync();
         fprintf(stderr, "WARNING: Unexpected bb 66 response: ");
         for (int i = 0; i < recv_length && i < 10; i++) {
             fprintf(stderr, "%02x ", response[i]);
@@ -1208,7 +1323,7 @@ int cmd_bdm_freeze(libusb_device_handle *handle, uint8_t *is_frozen) {
     int r;
     int sent_length;
     if (g_openlink_verbose) printf("\nSending 'BDM Freeze Check' command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 0);
     if (r != 0) {
         fprintf(stderr, "Error sending BDM Freeze command: %s\n", libusb_error_name(r));
         return -1;
@@ -1221,7 +1336,7 @@ int cmd_bdm_freeze(libusb_device_handle *handle, uint8_t *is_frozen) {
     // Receive response BACK INTO g_cmd_buffer
     int actual_response_len;
     if (g_openlink_verbose) printf("\nReceiving response to BDM Freeze Check command...\n");
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 500);
+    r = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_response_len, 500);
     if (r < 0) {
         // Timeout is expected when target is running - treat as "not frozen"
         if (r == LIBUSB_ERROR_TIMEOUT) {
@@ -1435,7 +1550,7 @@ int cmd_read_memory_block(libusb_device_handle *handle, uint32_t addr, uint8_t *
 
     // Send command
     int actual_length;
-    int ret = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
+    int ret = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
     if (ret < 0) {
         fprintf(stderr, "Error: **FAILED to send READ_MEMORY_BLOCK command: %s\n",
                 libusb_error_name(ret));
@@ -1443,7 +1558,7 @@ int cmd_read_memory_block(libusb_device_handle *handle, uint32_t addr, uint8_t *
     }
 
     // Receive response BACK INTO g_cmd_buffer
-    ret = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_length, 5000);
+    ret = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_length, 5000);
     if (ret < 0) {
         fprintf(stderr, "Error: **FAILED to receive READ_MEMORY_BLOCK response: %s\n",
                 libusb_error_name(ret));
@@ -1452,6 +1567,7 @@ int cmd_read_memory_block(libusb_device_handle *handle, uint32_t addr, uint8_t *
 
     // Validate response
     if (g_cmd_buffer[0] != 0x99 || g_cmd_buffer[1] != 0x66) {
+        usb_mark_out_of_sync();
         fprintf(stderr, "Error: Invalid response magic (expected 99 66, got %02x %02x)\n",
                 g_cmd_buffer[0], g_cmd_buffer[1]);
         return -1;
@@ -1520,7 +1636,7 @@ int cmd_07_17_setup_window(libusb_device_handle *handle, uint32_t addr) {
 
     // Send command without waiting for response
     int actual_length;
-    int ret = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
+    int ret = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
     if (ret < 0) {
         fprintf(stderr, "Error: **FAILED to send CMD 07 17 Setup Window: %s\n",
                 libusb_error_name(ret));
@@ -1576,7 +1692,7 @@ int cmd_07_1b(libusb_device_handle *handle, uint32_t addr, uint16_t size) {
 
     // Send command without waiting for response
     int actual_length;
-    int ret = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
+    int ret = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
     if (ret < 0) {
         fprintf(stderr, "Error: **FAILED to send CMD 07 1B Memory Region Setup: %s\n",
                 libusb_error_name(ret));
@@ -2198,7 +2314,7 @@ int cmd_read_bdm_reg(libusb_device_handle *handle, uint16_t reg, uint16_t *value
 
     // Send command
     int actual_length;
-    int ret = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
+    int ret = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 5000);
     if (ret < 0) {
         fprintf(stderr, "Error: **FAILED to send READ_BDM_REG command: %s\n",
                 libusb_error_name(ret));
@@ -2206,7 +2322,7 @@ int cmd_read_bdm_reg(libusb_device_handle *handle, uint16_t reg, uint16_t *value
     }
 
     // Receive response BACK INTO g_cmd_buffer
-    ret = libusb_bulk_transfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_length, 5000);
+    ret = usb_xfer(handle, ENDPOINT_IN, g_cmd_buffer, 256, &actual_length, 5000);
     if (ret < 0) {
         fprintf(stderr, "Error: **FAILED to receive READ_BDM_REG response: %s\n",
                 libusb_error_name(ret));
@@ -2215,6 +2331,7 @@ int cmd_read_bdm_reg(libusb_device_handle *handle, uint16_t reg, uint16_t *value
 
     // Validate response
     if (g_cmd_buffer[0] != 0x99 || g_cmd_buffer[1] != 0x66) {
+        usb_mark_out_of_sync();
         fprintf(stderr, "Error: Invalid response magic for READ_BDM_REG\n");
         return -1;
     }
@@ -2334,14 +2451,14 @@ int cmd_07_11_read_bdm_reg(libusb_device_handle *handle, uint16_t window, uint16
     }
 
     // Send command
-    int ret = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 1000);
+    int ret = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &actual_length, 1000);
     if (ret < 0) {
         printf("cmd_07_11_read_bdm_reg: send **FAILED: %s\n", libusb_error_name(ret));
         return -1;
     }
 
     // Receive response
-    ret = libusb_bulk_transfer(handle, ENDPOINT_IN, resp, 256, &actual_length, 1000);
+    ret = usb_xfer(handle, ENDPOINT_IN, resp, 256, &actual_length, 1000);
     if (ret < 0) {
         printf("cmd_07_11_read_bdm_reg: recv **FAILED: %s\n", libusb_error_name(ret));
         return -1;
@@ -2361,6 +2478,7 @@ int cmd_07_11_read_bdm_reg(libusb_device_handle *handle, uint16_t window, uint16
         return 0;
     }
 
+    usb_mark_out_of_sync();
     printf("cmd_07_11_read_bdm_reg: unexpected response\n");
     return -1;
 }
@@ -2834,7 +2952,7 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
     int r;
     int sent_length;
 
-    r = libusb_bulk_transfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 5000);
+    r = usb_xfer(handle, ENDPOINT_OUT, cmd, 256, &sent_length, 5000);
     if (r != 0) {
         fprintf(stderr, "Error sending CMD 07 13: %s\n", libusb_error_name(r));
         return -1;
@@ -2843,7 +2961,7 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
     // Receive response into local buffer (REVERTED - this function needs local buffer)
     unsigned char response[256];
     int actual_response_len;
-    r = libusb_bulk_transfer(handle, ENDPOINT_IN, response, 256, &actual_response_len, 5000);
+    r = usb_xfer(handle, ENDPOINT_IN, response, 256, &actual_response_len, 5000);
     if (r < 0) {
         fprintf(stderr, "Error receiving CMD 07 13 response: %s\n", libusb_error_name(r));
         return -1;
@@ -2861,6 +2979,7 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
         return 0;
     }
 
+    usb_mark_out_of_sync();
     fprintf(stderr, "Invalid response format for CMD 07 13\n");
     return -1;
 }
