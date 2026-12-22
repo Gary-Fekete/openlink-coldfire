@@ -1,0 +1,88 @@
+# TCP/IP stack for the M52233DEMO (MCF52233 ColdFire)
+#
+#   make test     build and run the host tests (no hardware, no cross compiler)
+#   make interop  run the stack against Linux's own networking on a TAP device,
+#                 in a private network namespace (no root needed)
+#   make interop-dhcp  the DHCP client against dnsmasq, the same way
+#   make firmware build the firmware for the board (needs m68k-elf-gcc)
+#   make flash    program it with OpenLink ColdFire's m68k-gdbserver
+
+HOST_CC ?= gcc
+HOST_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -g -O1 -Istack
+SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=undefined
+
+STACK_SRC = stack/net_core.c stack/arp.c stack/ipv4.c stack/udp.c stack/tcp.c stack/dhcp.c
+STACK_HDR = stack/net.h stack/net_config.h
+
+BUILD = build
+
+.PHONY: all test interop interop-dhcp firmware flash clean
+
+# ---- Firmware for the M52233DEMO ----
+CROSS = m68k-elf-
+FW_CC = $(CROSS)gcc
+FW_CPU = -mcpu=52235 -msoft-float
+# Three TCP connections: the stack's state has to fit in 32 KB of RAM
+# together with the Ethernet buffers
+FW_CFLAGS = $(FW_CPU) -std=gnu11 -Os -g -Wall -Wextra -Wshadow \
+            -ffunction-sections -fdata-sections -ffreestanding \
+            -Istack -Iport/m52233 -DNET_TCP_SOCKETS=3 -DNET_TCP_IDLE_TIMEOUT_MS=60000u
+# No C library and no libgcc: for -mcpu=52235 the toolchain would link their
+# plain 68000 builds, which contain instructions ColdFire does not have
+FW_LDFLAGS = $(FW_CPU) -nostdlib -nostartfiles -T port/m52233/m52233.ld \
+             -Wl,--gc-sections -Wl,-Map=$(BUILD)/firmware.map
+FW_SRC = port/m52233/main.c port/m52233/board.c port/m52233/fec.c \
+         port/m52233/libc_min.c $(STACK_SRC)
+FW_HDR = port/m52233/board.h port/m52233/fec.h $(STACK_HDR)
+GDBSERVER ?= m68k-gdbserver
+
+all: test
+
+test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp
+	./$(BUILD)/test_net
+	./$(BUILD)/test_tcp
+	./$(BUILD)/test_tcp_idle
+	./$(BUILD)/test_dhcp
+
+$(BUILD)/test_dhcp: tests/test_dhcp.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/test_dhcp.c $(STACK_SRC)
+
+# The same TCP tests file built with the idle timeout on runs only that test
+$(BUILD)/test_tcp_idle: tests/test_tcp.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -DNET_TCP_IDLE_TIMEOUT_MS=60000u -o $@ tests/test_tcp.c $(STACK_SRC)
+
+$(BUILD)/test_tcp: tests/test_tcp.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/test_tcp.c $(STACK_SRC)
+
+$(BUILD)/test_net: tests/test_net.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/test_net.c $(STACK_SRC)
+
+interop: $(BUILD)/tap_stack
+	unshare -Urn tests/interop.sh
+
+# The DHCP client against dnsmasq; takes about 80 seconds
+interop-dhcp: $(BUILD)/tap_stack
+	unshare -Urn tests/interop_dhcp.sh
+
+$(BUILD)/tap_stack: host/tap_main.c $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ host/tap_main.c $(STACK_SRC)
+
+firmware: $(BUILD)/firmware.elf
+
+$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld
+	@mkdir -p $(BUILD)
+	$(FW_CC) $(FW_CFLAGS) -fno-builtin -fno-tree-loop-distribute-patterns \
+		$(FW_LDFLAGS) -o $@ port/m52233/startup.S $(FW_SRC)
+	$(CROSS)objcopy -O srec $@ $(BUILD)/firmware.s19
+	$(CROSS)size $@
+
+flash: $(BUILD)/firmware.elf
+	$(GDBSERVER) --program $(BUILD)/firmware.elf -v
+
+clean:
+	rm -rf $(BUILD)

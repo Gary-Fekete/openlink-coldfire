@@ -1,0 +1,3 @@
+build/
+# the repository above ignores test_* except test_*.c
+!test_*.h

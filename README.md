@@ -283,6 +283,13 @@ openlink-coldfire/
 └── README.md
 ```
 
+## TCP/IP Stack for the M52233DEMO
+
+The `m52233-tcpip/` folder holds a small TCP/IP stack written from scratch for the
+MCF52233 (ARP, IPv4, ICMP, UDP, TCP and a DHCP client), a polled driver for the
+on-chip Ethernet controller and PHY, and a demo firmware for the M52233DEMO board.
+It is flashed and debugged with `m68k-gdbserver`. See `m52233-tcpip/README.md`.
+
 ## Contributing
 
 Contributions are welcome! Please submit pull requests or open issues on GitHub.

@@ -1,0 +1,116 @@
+/*
+ * Compile-time sizes of the TCP/IP stack.
+ *
+ * Everything is statically allocated inside struct net. These values are
+ * chosen for a 32 KB RAM microcontroller; a port may override any of them
+ * with -D on the compiler command line.
+ */
+#ifndef NET_CONFIG_H
+#define NET_CONFIG_H
+
+/* Largest Ethernet frame handled, without the 4-byte CRC */
+#ifndef NET_FRAME_MAX
+#define NET_FRAME_MAX       1514
+#endif
+
+/* ARP cache entries */
+#ifndef NET_ARP_ENTRIES
+#define NET_ARP_ENTRIES     8
+#endif
+
+/* Lifetime of a resolved ARP entry, and of an unanswered request */
+#ifndef NET_ARP_TTL_MS
+#define NET_ARP_TTL_MS      (5u * 60u * 1000u)
+#endif
+#ifndef NET_ARP_PENDING_MS
+#define NET_ARP_PENDING_MS  1000u
+#endif
+
+/* UDP sockets */
+#ifndef NET_UDP_SOCKETS
+#define NET_UDP_SOCKETS     4
+#endif
+
+/* Host name sent to the DHCP server (option 12). Undefine to send none. */
+#ifndef NET_DHCP_HOSTNAME
+#define NET_DHCP_HOSTNAME   "coldfire"
+#endif
+
+/* TCP connections that can be open at once, and listening ports */
+#ifndef NET_TCP_SOCKETS
+#define NET_TCP_SOCKETS     4
+#endif
+#ifndef NET_TCP_LISTENERS
+#define NET_TCP_LISTENERS   4
+#endif
+
+/* Per-connection TCP buffers, in bytes. The receive buffer bounds the
+ * advertised window; the send buffer holds data until it is acknowledged. */
+#ifndef NET_TCP_RXBUF
+#define NET_TCP_RXBUF       1024
+#endif
+#ifndef NET_TCP_TXBUF
+#define NET_TCP_TXBUF       1460
+#endif
+
+/* TCP timing, in milliseconds */
+#ifndef NET_TCP_RTO_INITIAL_MS
+#define NET_TCP_RTO_INITIAL_MS  1000u   /* before a round trip has been measured */
+#endif
+#ifndef NET_TCP_RTO_MIN_MS
+#define NET_TCP_RTO_MIN_MS      200u
+#endif
+#ifndef NET_TCP_RTO_MAX_MS
+#define NET_TCP_RTO_MAX_MS      30000u
+#endif
+#ifndef NET_TCP_TIME_WAIT_MS
+#define NET_TCP_TIME_WAIT_MS    2000u   /* how long a closed connection lingers */
+#endif
+
+/* An empty segment outside the receive window is answered at most this
+ * often per connection. Without a limit, two ends that disagree about
+ * the sequence numbers answer each other for ever (an "ACK storm", which
+ * an attacker can provoke by injecting data into a connection). */
+#ifndef NET_TCP_REACK_MS
+#define NET_TCP_REACK_MS        200u
+#endif
+
+/* A connection on which nothing has arrived for this long is reset, so
+ * that a peer cannot occupy the few sockets for ever by connecting and
+ * going silent. 0 turns the check off. */
+#ifndef NET_TCP_IDLE_TIMEOUT_MS
+#define NET_TCP_IDLE_TIMEOUT_MS 0u
+#endif
+
+/* Retransmissions of one segment before the connection is given up */
+#ifndef NET_TCP_MAX_RETRIES
+#define NET_TCP_MAX_RETRIES     8
+#endif
+#ifndef NET_TCP_SYN_RETRIES
+#define NET_TCP_SYN_RETRIES     5       /* our own connection attempts */
+#endif
+/* Retransmissions of our SYN+ACK when both ends opened at once */
+#ifndef NET_TCP_SYNACK_RETRIES
+#define NET_TCP_SYNACK_RETRIES  2
+#endif
+
+/* How often, at most, the secret key is replaced by one that includes the
+ * entropy gathered since. The previous key stays valid for checking, and
+ * must outlive a SYN cookie (33 s). */
+#ifndef NET_REKEY_MS
+#define NET_REKEY_MS            60000u
+#endif
+
+/* ICMP errors and TCP resets sent per second, at most. They answer
+ * packets nobody asked for, so an unlimited rate would let an attacker
+ * use this host to bounce traffic at a forged source address. */
+#ifndef NET_ERROR_RATE
+#define NET_ERROR_RATE          10
+#endif
+
+/* Default time-to-live of transmitted IPv4 packets */
+#ifndef NET_IP_TTL
+#define NET_IP_TTL          64
+#endif
+
+#endif /* NET_CONFIG_H */

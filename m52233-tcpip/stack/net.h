@@ -1,0 +1,521 @@
+/*
+ * A small TCP/IP stack for microcontrollers.
+ *
+ * - One network interface per struct net; all state lives in that struct.
+ *   There is no dynamic memory and no global state, so several instances
+ *   can run side by side (the host tests connect two of them back to back).
+ * - Headers are read and written byte by byte, so the code is independent
+ *   of byte order and alignment: it runs unchanged on a big-endian ColdFire
+ *   and a little-endian PC.
+ * - The stack is driven from one context: the port calls net_input() for
+ *   each received frame and net_poll() regularly with the time in
+ *   milliseconds. Nothing here is re-entrant; do not call into the stack
+ *   from an interrupt handler.
+ */
+#ifndef NET_H
+#define NET_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "net_config.h"
+
+/* ------------------------------------------------------------------ */
+/* Addresses                                                           */
+/* ------------------------------------------------------------------ */
+
+/* IPv4 address as a number: 192.168.1.2 is 0xC0A80102 on every machine */
+typedef uint32_t ip4_t;
+#define IP4(a, b, c, d) \
+    (((ip4_t)(a) << 24) | ((ip4_t)(b) << 16) | ((ip4_t)(c) << 8) | (ip4_t)(d))
+#define IP4_BROADCAST   0xFFFFFFFFu
+#define IP4_ANY         0u
+
+typedef struct {
+    uint8_t b[6];
+} mac_t;
+
+/* ------------------------------------------------------------------ */
+/* Frame layout                                                        */
+/* ------------------------------------------------------------------ */
+
+#define ETH_HDR_LEN     14
+#define ETH_MIN_LEN     60      /* without CRC; shorter frames are padded */
+#define ETH_TYPE_IP4    0x0800
+#define ETH_TYPE_ARP    0x0806
+
+#define IP4_HDR_LEN     20      /* without options; none are ever sent */
+#define IP_PROTO_ICMP   1
+#define IP_PROTO_TCP    6
+#define IP_PROTO_UDP    17
+
+#define UDP_HDR_LEN     8
+
+/* Largest payload of one IPv4 packet / one UDP datagram that can be sent */
+#define NET_IP_PAYLOAD_MAX  (NET_FRAME_MAX - ETH_HDR_LEN - IP4_HDR_LEN)
+#define NET_UDP_PAYLOAD_MAX (NET_IP_PAYLOAD_MAX - UDP_HDR_LEN)
+
+/* Big-endian (network order) access to header fields */
+static inline uint16_t rd16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+static inline uint32_t rd32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static inline void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+static inline void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+/* ------------------------------------------------------------------ */
+/* Interface and protocol state                                        */
+/* ------------------------------------------------------------------ */
+
+struct net;
+
+/*
+ * Driver hook: transmit one complete Ethernet frame (destination address
+ * first, no CRC). The frame is at least ETH_MIN_LEN bytes. The buffer
+ * belongs to the stack and is reused as soon as the call returns, so the
+ * driver must copy or send it before returning.
+ *
+ * @return 0 if the frame was accepted, non-zero if it was dropped
+ */
+typedef int (*net_tx_fn)(void *drv, const uint8_t *frame, uint16_t len);
+
+/* Counters, for diagnosis (readable with a debugger while running) */
+struct net_stats {
+    uint32_t rx_frames;         /* frames handed to net_input() */
+    uint32_t rx_dropped;        /* malformed, not for us, or unsupported */
+    uint32_t rx_cksum_errors;   /* IP, ICMP, UDP or TCP checksum wrong */
+    uint32_t tx_frames;         /* frames handed to the driver */
+    uint32_t tx_errors;         /* driver refused a frame */
+    uint32_t arp_requests_rx;
+    uint32_t arp_replies_rx;
+    uint32_t arp_requests_tx;
+    uint32_t arp_replies_tx;
+    uint32_t arp_unresolved;    /* packets dropped waiting for an ARP reply */
+    uint32_t ip_rx;
+    uint32_t ip_tx;
+    uint32_t icmp_echo_rx;      /* echo requests answered */
+    uint32_t udp_rx;
+    uint32_t udp_tx;
+    uint32_t udp_no_port;       /* datagrams for a port nobody listens on */
+    uint32_t tcp_rx;
+    uint32_t tcp_tx;
+    uint32_t tcp_retransmits;
+    uint32_t tcp_resets_tx;
+    uint32_t tcp_cookies_sent;      /* connection requests answered (no state kept) */
+    uint32_t tcp_cookies_bad;       /* handshake completions that failed the check */
+    uint32_t tcp_idle_closed;       /* connections reset after the idle timeout */
+    uint32_t errors_suppressed;     /* ICMP errors and resets withheld by the rate limit */
+};
+
+#define ARP_FREE        0
+#define ARP_PENDING     1   /* request sent, no reply yet */
+#define ARP_RESOLVED    2
+
+struct arp_entry {
+    ip4_t ip;
+    mac_t mac;
+    uint32_t expires_ms;    /* time at which the entry is dropped */
+    uint8_t state;
+};
+
+struct udp_sock;
+
+/*
+ * Called for each datagram received on a bound UDP socket. data points
+ * into the receive frame and is valid only during the call. Replying from
+ * inside the callback with udp_send() is allowed.
+ */
+typedef void (*udp_recv_fn)(struct net *n, struct udp_sock *s, ip4_t src,
+                            uint16_t sport, const uint8_t *data, uint16_t len);
+
+struct udp_sock {
+    uint16_t port;          /* local port; 0 = slot is free */
+    udp_recv_fn recv;
+    void *user;             /* for the application */
+};
+
+/* ------------------------------------------------------------------ */
+/* TCP connection state                                                */
+/* ------------------------------------------------------------------ */
+
+struct tcp_sock;
+
+/* What the stack reports to the application about a connection */
+enum tcp_event {
+    TCP_EV_CONNECTED,   /* open: an accepted connection, or tcp_connect() succeeded */
+    TCP_EV_DATA,        /* received data is waiting: fetch it with tcp_recv() */
+    TCP_EV_SENT,        /* sent data was acknowledged: there is room to send more */
+    TCP_EV_PEER_CLOSED, /* the peer sent all it had; sending is still possible */
+    TCP_EV_CLOSED       /* the connection is gone (closed, reset or timed out);
+                           the socket must not be used after this event */
+};
+
+/*
+ * Called from net_input() or net_poll(). The handler may call tcp_send(),
+ * tcp_recv(), tcp_close() and tcp_abort() on the socket.
+ */
+typedef void (*tcp_event_fn)(struct net *n, struct tcp_sock *s, enum tcp_event ev);
+
+struct tcp_listener {
+    uint16_t port;          /* 0 = slot is free */
+    tcp_event_fn event;
+    void *user;
+};
+
+struct tcp_sock {
+    uint8_t state;          /* TCP_CLOSED means the slot is free */
+    uint8_t flags;
+    uint8_t retries;        /* consecutive retransmissions of the oldest data */
+    uint8_t dupacks;
+    uint16_t lport, rport;
+    ip4_t rip;
+
+    /* Send side. txbuf holds the bytes from sequence number snd_una on:
+     * first those sent and not yet acknowledged, then those not yet sent. */
+    uint32_t snd_una;       /* oldest unacknowledged sequence number */
+    uint32_t snd_nxt;       /* next sequence number to send */
+    uint32_t snd_max;       /* highest snd_nxt reached (snd_nxt goes back on a timeout) */
+    uint32_t snd_wnd;       /* peer's receive window */
+    uint32_t snd_wl1, snd_wl2;  /* segment that last updated snd_wnd */
+    uint16_t mss;           /* largest segment the peer accepts */
+    uint16_t tx_len;        /* bytes in txbuf */
+
+    /* Receive side. rxbuf holds in-order data the application has not read. */
+    uint32_t rcv_nxt;       /* next sequence number expected */
+    uint16_t rx_len;        /* bytes in rxbuf */
+    uint16_t rcv_adv;       /* window last advertised to the peer */
+
+    /* Retransmission timer and round-trip time estimate (RFC 6298) */
+    uint32_t timer_ms;      /* when the timer fires, if TF_TIMER is set */
+    uint32_t rto_ms;
+    uint32_t srtt_ms8;      /* smoothed round-trip time, times 8 */
+    uint32_t rttvar_ms4;    /* round-trip time variation, times 4 */
+    uint32_t rtt_seq;       /* sequence number whose acknowledgement is being timed */
+    uint32_t rtt_start_ms;
+    uint32_t reack_ms;      /* when an out-of-window empty segment was last answered */
+    uint32_t heard_ms;      /* when a valid segment last arrived */
+
+    tcp_event_fn event;
+    void *user;             /* for the application */
+
+    uint8_t txbuf[NET_TCP_TXBUF];
+    uint8_t rxbuf[NET_TCP_RXBUF];
+};
+
+/* ------------------------------------------------------------------ */
+/* DHCP client state                                                   */
+/* ------------------------------------------------------------------ */
+
+enum dhcp_state {
+    DHCP_OFF = 0,
+    DHCP_SELECTING,     /* DISCOVER sent, waiting for an offer */
+    DHCP_REQUESTING,    /* REQUEST sent for the offered address */
+    DHCP_BOUND,         /* address in use */
+    DHCP_RENEWING,      /* asking the same server to extend the lease */
+    DHCP_REBINDING      /* asking any server, before the lease runs out */
+};
+
+/* Called when an address has been obtained (bound = 1) or lost (bound = 0) */
+typedef void (*dhcp_event_fn)(struct net *n, int bound);
+
+struct dhcp_client {
+    uint8_t state;
+    uint8_t retries;
+    uint8_t have_lease;     /* the address in use came from a server */
+    uint32_t xid;           /* transaction number of the exchange in progress */
+    ip4_t server;           /* the server that made the offer */
+    ip4_t offered;
+    ip4_t dns;              /* first name server offered, or 0 */
+    uint32_t lease_s;       /* lease length; 0xFFFFFFFF = for ever */
+    uint32_t t1_s, t2_s;    /* when to renew and when to rebind */
+    uint32_t elapsed_s;     /* seconds since the lease was granted */
+    uint32_t second_ms;     /* time of the last whole second counted */
+    uint32_t retry_ms;      /* when to send again */
+    uint32_t start_ms;      /* when this acquisition began */
+    uint32_t renewals;      /* leases extended so far */
+    struct udp_sock *sock;
+    dhcp_event_fn event;
+};
+
+struct net {
+    /* Configuration */
+    mac_t mac;
+    ip4_t ip;               /* IP4_ANY until configured */
+    ip4_t netmask;
+    ip4_t gateway;          /* IP4_ANY = no router */
+
+    /* Driver */
+    net_tx_fn tx;
+    void *drv;
+
+    uint32_t now_ms;        /* time of the latest net_poll() */
+    uint16_t ip_id;         /* identification of the next IPv4 packet */
+
+    struct arp_entry arp[NET_ARP_ENTRIES];
+
+    /* The frame being built for transmission */
+    uint8_t txbuf[NET_FRAME_MAX];
+
+    /* One IPv4 frame held back until ARP resolves its next hop */
+    uint8_t pending[NET_FRAME_MAX];
+    uint16_t pending_len;   /* 0 = nothing waiting */
+    ip4_t pending_hop;
+
+    struct udp_sock udp[NET_UDP_SOCKETS];
+
+    struct dhcp_client dhcp;
+
+    struct tcp_listener tcp_listen[NET_TCP_LISTENERS];
+    struct tcp_sock tcp[NET_TCP_SOCKETS];
+    uint32_t tcp_isn;       /* clock component of initial sequence numbers */
+    uint16_t tcp_port;      /* next local port for tcp_connect() */
+
+    uint32_t tcp_cookie_ms; /* when a connection request was last answered */
+    uint8_t tcp_cookie_out; /* 1 once any request has been answered */
+
+    /* Secret key for initial sequence numbers and SYN cookies. Entropy is
+     * gathered in the pool all the time; the key is replaced from it only
+     * now and then, and the key before stays valid for checking, so that
+     * a cookie issued under one key can still be verified. */
+    uint32_t secret[2];
+    uint32_t secret_old[2];
+    uint32_t pool[2];
+    uint32_t rekey_ms;      /* when the key was last replaced */
+    uint8_t pool_dirty;     /* entropy has arrived since then */
+
+    /* Rate limit for ICMP errors and TCP resets */
+    uint32_t error_window_ms;
+    uint8_t error_count;
+
+    struct net_stats stats;
+};
+
+/* ------------------------------------------------------------------ */
+/* Core                                                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Prepare an interface. The address configuration can be given here or
+ * changed later with net_set_ip4().
+ */
+void net_init(struct net *n, const mac_t *mac, net_tx_fn tx, void *drv);
+void net_set_ip4(struct net *n, ip4_t ip, ip4_t netmask, ip4_t gateway);
+
+/*
+ * Hand one received Ethernet frame (without CRC) to the stack. The frame
+ * is only read, and only during the call.
+ */
+void net_input(struct net *n, const uint8_t *frame, uint16_t len);
+
+/*
+ * Run the stack's timers. Call it regularly (every few tens of
+ * milliseconds at least) with a monotonic millisecond clock, which may
+ * wrap around.
+ */
+void net_poll(struct net *n, uint32_t now_ms);
+
+/*
+ * Give the stack an unpredictable value for its secret key, from which TCP
+ * initial sequence numbers and SYN cookies are derived. Without any, the
+ * key depends only on the MAC address, and an attacker who knows that can
+ * predict sequence numbers and forge segments. Call it at start-up with
+ * whatever the platform has (a hardware random number, or the timing of
+ * external events), and again whenever more is available. The value goes
+ * into a pool; net_poll() makes a new key from the pool when it is safe.
+ */
+void net_add_entropy(struct net *n, uint32_t value);
+
+/* 1 if another ICMP error or TCP reset may be sent now (rate limit) */
+int net_error_allowed(struct net *n);
+
+/* Keyed hash of three words under the stack's secret key, or (old != 0)
+ * under the key that was in use before the latest change */
+uint32_t net_keyed_hash(const struct net *n, int old, uint32_t a, uint32_t b, uint32_t c);
+
+/* How long a SYN cookie stays valid: two periods of 2^14 ms */
+#define NET_TCP_COOKIE_SLOT_SHIFT   14
+#define NET_TCP_COOKIE_LIFE_MS      (2u << NET_TCP_COOKIE_SLOT_SHIFT)
+
+/*
+ * Announce our address to the network (a gratuitous ARP). Worth doing
+ * when the link comes up: neighbours and switches learn where we are.
+ */
+void net_announce(struct net *n);
+
+/* ------------------------------------------------------------------ */
+/* Checksum                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Sum data as 16-bit big-endian words into a running 32-bit total
+ * (start with 0). An odd final byte is padded with zero.
+ */
+uint32_t net_sum(const uint8_t *data, size_t len, uint32_t sum);
+
+/* Fold a running total into the 16-bit ones'-complement checksum */
+uint16_t net_sum_fold(uint32_t sum);
+
+/* Running total of the TCP/UDP pseudo-header */
+uint32_t net_sum_pseudo(ip4_t src, ip4_t dst, uint8_t proto, uint16_t len);
+
+/* ------------------------------------------------------------------ */
+/* IPv4 (used by the transport protocols)                              */
+/* ------------------------------------------------------------------ */
+
+/* Where the payload of the next IPv4 packet is to be written */
+static inline uint8_t *ip4_payload(struct net *n) {
+    return n->txbuf + ETH_HDR_LEN + IP4_HDR_LEN;
+}
+
+/*
+ * Send the payload that was written at ip4_payload(n).
+ *
+ * @return 0 if sent or held for ARP, -1 if it could not be sent
+ *         (too long, no address, no route, driver error)
+ */
+int ip4_send(struct net *n, ip4_t dst, uint8_t proto, uint16_t payload_len);
+
+/* 1 if dst is a broadcast address on this interface */
+int ip4_is_broadcast(const struct net *n, ip4_t dst);
+
+/* ------------------------------------------------------------------ */
+/* UDP                                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Bind a UDP socket to a local port.
+ *
+ * @return the socket, or NULL if the port is taken or no slot is free
+ */
+struct udp_sock *udp_bind(struct net *n, uint16_t port, udp_recv_fn recv, void *user);
+void udp_close(struct udp_sock *s);
+
+/*
+ * Send one datagram from a bound socket.
+ *
+ * @return 0 if sent or held for ARP, -1 on error (too long, no route)
+ */
+int udp_send(struct net *n, struct udp_sock *s, ip4_t dst, uint16_t dport,
+             const uint8_t *data, uint16_t len);
+
+/* ------------------------------------------------------------------ */
+/* DHCP client                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Obtain the address configuration from a DHCP server, and keep the lease
+ * renewed. The client keeps asking until a server answers. Until then the
+ * interface has whatever address it had: none (n->ip is IP4_ANY), or one
+ * set with net_set_ip4(), which stays in use as a fallback and is replaced
+ * when a server gives one. When a lease is lost the interface is left
+ * without an address (the callback says so; a fallback can be set again).
+ *
+ * Calling it again gives up any lease and starts over, which is the thing
+ * to do when the link comes back up. It uses one UDP socket (port 68).
+ *
+ * DHCP has no authentication: whoever answers first on the network
+ * decides the address, the router and the name server.
+ *
+ * @param event  called when an address is obtained or lost; may be NULL
+ * @return       0 if started, -1 if no UDP socket is free
+ */
+int dhcp_start(struct net *n, dhcp_event_fn event);
+
+/* Stop the client. The address in use, if any, is kept but no longer renewed. */
+void dhcp_stop(struct net *n);
+
+/* 1 while an address obtained from a server is in use */
+int dhcp_bound(const struct net *n);
+
+/* ------------------------------------------------------------------ */
+/* TCP                                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Accept connections on a port. Each new connection is reported with
+ * TCP_EV_CONNECTED on a socket of its own, whose user pointer starts as
+ * the one given here.
+ *
+ * @return 0 on success, -1 if the port is taken or no slot is free
+ */
+int tcp_listen(struct net *n, uint16_t port, tcp_event_fn event, void *user);
+void tcp_unlisten(struct net *n, uint16_t port);
+
+/*
+ * Open a connection. TCP_EV_CONNECTED follows when it is established,
+ * TCP_EV_CLOSED if it is refused or times out.
+ *
+ * @return the socket, or NULL if none is free or there is no address yet
+ */
+struct tcp_sock *tcp_connect(struct net *n, ip4_t dst, uint16_t dport,
+                             tcp_event_fn event, void *user);
+
+/*
+ * Queue data for sending. Returns how many bytes were taken, which is
+ * less than len (possibly 0) when the send buffer is full; TCP_EV_SENT
+ * tells when to try again.
+ */
+uint16_t tcp_send(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16_t len);
+
+/* Fetch received data. Returns the number of bytes copied to buf. */
+uint16_t tcp_recv(struct net *n, struct tcp_sock *s, uint8_t *buf, uint16_t max);
+
+uint16_t tcp_rx_available(const struct tcp_sock *s);
+uint16_t tcp_tx_space(const struct tcp_sock *s);
+/* 1 once the connection is open and until it is closed from either side */
+int tcp_is_open(const struct tcp_sock *s);
+
+/*
+ * Close after everything queued has been sent. Data that arrives
+ * afterwards is discarded. TCP_EV_CLOSED follows when the peer has
+ * acknowledged the close.
+ */
+void tcp_close(struct net *n, struct tcp_sock *s);
+
+/* Drop the connection at once with a reset. No event follows. */
+void tcp_abort(struct net *n, struct tcp_sock *s);
+
+/* ------------------------------------------------------------------ */
+/* Internal: called between the protocol files                         */
+/* ------------------------------------------------------------------ */
+
+void arp_input(struct net *n, const uint8_t *frame, uint16_t len);
+void arp_poll(struct net *n);
+/* MAC address of a next hop, or NULL if it is not (yet) known */
+const mac_t *arp_lookup(struct net *n, ip4_t hop);
+/* Ask the network for the MAC address of hop (uses n->txbuf) */
+void arp_request(struct net *n, ip4_t hop);
+
+void ip4_input(struct net *n, const uint8_t *frame, uint16_t len);
+void icmp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *seg, uint16_t len);
+/* Report an unreachable port back to the sender of ip_hdr */
+void icmp_port_unreachable(struct net *n, const uint8_t *ip_hdr, uint16_t ip_len);
+void udp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *ip_hdr,
+               uint16_t ip_len, const uint8_t *seg, uint16_t len);
+void tcp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *seg, uint16_t len);
+void tcp_poll(struct net *n);
+void dhcp_poll(struct net *n);
+/* As ip4_send() and udp_send(), with the source address given (DHCP sends
+ * from 0.0.0.0 until it has a lease) */
+int ip4_send_from(struct net *n, ip4_t src, ip4_t dst, uint8_t proto, uint16_t payload_len);
+int udp_send_from(struct net *n, struct udp_sock *s, ip4_t src, ip4_t dst, uint16_t dport,
+                  const uint8_t *data, uint16_t len);
+
+/* Transmit buf[0..len), Ethernet header already filled in. buf must have
+ * room for ETH_MIN_LEN bytes: short frames are padded in place. */
+int eth_send(struct net *n, uint8_t *buf, uint16_t len);
+/* Fill the Ethernet header of buf */
+void eth_fill(struct net *n, uint8_t *buf, const mac_t *dst, uint16_t type);
+extern const mac_t NET_MAC_BROADCAST;
+
+#endif /* NET_H */
