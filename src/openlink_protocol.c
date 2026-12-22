@@ -1180,25 +1180,26 @@ int cmd_07_14_write_debug_reg(libusb_device_handle *handle, uint16_t drc, uint32
     cmd[4] = 0x07;
     cmd[5] = 0x14;
 
-    // WDMREG encoding: 0x2C{0x42 | DRc[4:0]}
-    // From MCF52235 Reference Manual: 0x2C is WDMREG opcode, 0x42 is base value
-    cmd[6] = 0x2C;
-    cmd[7] = 0x42 | (drc & 0x1F);  // 0x42 + 5-bit register code
-    cmd[8] = 0x00;
-    cmd[9] = 0x00;
-
-    // Register parameter (matches DRc for consistency)
-    cmd[10] = 0x00;
-    cmd[11] = drc & 0xFF;
+    // Command 07 14 shifts five 16-bit words out to the BDM port.
+    // WDMREG is three words: the operation word 0x2C80 | DRc, then the
+    // 32-bit data, high word first. The last two words are BDM NOPs.
+    // (cmd_07_14_write_bdm_reg sends WCREG the same way: 0x2880, 0x0000,
+    // Rc, data high, data low.)
+    uint16_t op = 0x2C80 | (drc & 0x1F);
+    cmd[6] = (op >> 8) & 0xFF;
+    cmd[7] = op & 0xFF;
 
     // Value (big-endian 32-bit)
-    cmd[12] = (value >> 24) & 0xFF;
-    cmd[13] = (value >> 16) & 0xFF;
-    cmd[14] = (value >> 8) & 0xFF;
-    cmd[15] = value & 0xFF;
+    cmd[8] = (value >> 24) & 0xFF;
+    cmd[9] = (value >> 16) & 0xFF;
+    cmd[10] = (value >> 8) & 0xFF;
+    cmd[11] = value & 0xFF;
 
-    printf("DEBUG WDMREG: DRc=0x%02X, value=0x%08X, cmd[6-7]=0x%02X%02X\n",
-           drc, value, cmd[6], cmd[7]);
+    // Two BDM NOPs
+    cmd[12] = 0x00;
+    cmd[13] = 0x00;
+    cmd[14] = 0x00;
+    cmd[15] = 0x00;
 
     return send_aa_command(handle, cmd, 256, "CMD 07 14 (WDMREG)");
 }

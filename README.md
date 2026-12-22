@@ -185,10 +185,18 @@ hbreak *0x400          # Hardware breakpoint at address
 watch variable          # Data watchpoint
 
 # Execution
-continue               # Run
+continue               # Run until a breakpoint or Ctrl-C
 step                   # Step one source line
 stepi                  # Step one instruction
 next                   # Step over function calls
+detach                 # Let go of the target; the firmware keeps running
+
+# Target control
+monitor reset          # Hardware reset, halted at the reset vector
+monitor reset run      # Hardware reset, firmware running
+monitor halt           # Stop the processor
+monitor go             # Let it run again
+maintenance flush register-cache   # After "monitor reset": make GDB re-read the registers
 
 # Inspection
 info registers         # Show all registers

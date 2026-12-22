@@ -77,7 +77,11 @@ static int g_server_socket = -1;
 static int g_client_socket = -1;
 static volatile int g_running = 1;
 static int g_target_halted = 1;
-static int g_step_count = 0;  /* Track single-steps for BDM reset workaround */
+
+/* Hardware reset through the probe; defined after init_target() */
+static int target_reset_halt(uint32_t *sp_out, uint32_t *pc_out);
+/* Disarm PC breakpoints and triggers; defined with the breakpoint code */
+static void clear_debug_triggers(void);
 
 /* Signal handler for clean shutdown */
 static void signal_handler(int sig) {
@@ -102,6 +106,12 @@ static int send_packet(int sock, const char *data) {
     uint8_t checksum = calc_checksum(data, len);
 
     int pkt_len = snprintf(packet, sizeof(packet), "$%s#%02x", data, checksum);
+    if (pkt_len < 0 || pkt_len >= (int)sizeof(packet)) {
+        /* Reply does not fit: sending pkt_len bytes would read past the buffer */
+        fprintf(stderr, "send_packet: reply of %d bytes does not fit in %zu\n",
+                len, sizeof(packet));
+        return -1;
+    }
 
     printf("TX: %s\n", packet);
     fflush(stdout);
@@ -378,6 +388,50 @@ static int handle_write_register(int sock, const char *data) {
 }
 
 /* Handle 'm' - read memory */
+/*
+ * Largest memory read sent to the probe in one transfer.
+ *
+ * The probe cannot return a large block in one cmd_0717 transfer: a
+ * 2048-byte request times out and leaves the probe unresponsive until it
+ * is power-cycled, and 128-byte requests fail intermittently. 100-byte
+ * requests are reliable, so stay just below that on a 4-byte boundary.
+ */
+#define TARGET_READ_CHUNK 96
+
+/*
+ * Read target memory of any length and alignment.
+ *
+ * The probe reads whole longwords from a longword-aligned address: given
+ * an unaligned address it returns the data from the aligned address
+ * below it. So each transfer here starts on a 4-byte boundary, covers
+ * whole longwords, and the bytes asked for are copied out of it.
+ *
+ * @return 0 on success, -1 if any transfer failed
+ */
+static int target_read_memory(uint32_t addr, uint8_t *buf, uint32_t len) {
+    uint8_t tmp[TARGET_READ_CHUNK];
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint32_t cur = addr + done;
+        uint32_t base = cur & ~(uint32_t)3;      /* aligned start */
+        uint32_t skip = cur - base;              /* bytes before the wanted one */
+        uint32_t span = skip + (len - done);     /* from base to the end wanted */
+        if (span > TARGET_READ_CHUNK) {
+            span = TARGET_READ_CHUNK;
+        }
+        uint32_t rd = (span + 3) & ~(uint32_t)3; /* whole longwords */
+
+        if (cmd_0717_read_memory(g_usb_dev, base, (uint16_t)rd,
+                                 tmp, (int)sizeof(tmp)) != 0) {
+            return -1;
+        }
+        memcpy(buf + done, tmp + skip, span - skip);
+        done += span - skip;
+    }
+    return 0;
+}
+
 static int handle_read_memory(int sock, const char *data) {
     char *comma = strchr(data, ',');
     if (!comma) {
@@ -387,8 +441,12 @@ static int handle_read_memory(int sock, const char *data) {
     uint32_t addr = strtoul(data, NULL, 16);
     uint32_t len = strtoul(comma + 1, NULL, 16);
 
-    if (len > MAX_PACKET_SIZE / 2) {
-        len = MAX_PACKET_SIZE / 2;
+    /* The reply is two hex digits per byte plus "$", "#" and a two-digit
+     * checksum, and must fit in one packet. GDB asks again for the rest
+     * when it gets fewer bytes than it requested. */
+    uint32_t max_len = ((MAX_PACKET_SIZE - 5) / 2) & ~(uint32_t)3;
+    if (len > max_len) {
+        len = max_len;  /* multiple of 4, so GDB's next request stays aligned */
     }
 
     uint8_t *buffer = malloc(len);
@@ -396,7 +454,7 @@ static int handle_read_memory(int sock, const char *data) {
         return send_error(sock, 12);  /* ENOMEM */
     }
 
-    int result = cmd_0717_read_memory(g_usb_dev, addr, len, buffer, len);
+    int result = target_read_memory(addr, buffer, len);
     if (result != 0) {
         free(buffer);
         return send_error(sock, 5);  /* EIO */
@@ -451,6 +509,15 @@ static int handle_write_memory(int sock, const char *data) {
 
 /* CSR bit definitions for ColdFire V2 Debug Module */
 #define CSR_SSM     (1 << 4)    /* Single Step Mode */
+#define CSR_IPI     (1 << 5)    /* Ignore pending interrupts while single-stepping */
+#define CSR_CONFIG_MASK 0x0000FFFFu /* Writable configuration bits */
+/* Halt status bits. They read as set once after the processor halts and
+ * are cleared by reading CSR. */
+#define CSR_FOF     (1u << 27)  /* Fault-on-fault */
+#define CSR_TRG     (1u << 26)  /* Hardware breakpoint trigger */
+#define CSR_HALT    (1u << 25)  /* HALT instruction executed */
+#define CSR_BKPT    (1u << 24)  /* Halted by a BDM halt request */
+#define CSR_STATUS_MASK (CSR_FOF | CSR_TRG | CSR_HALT | CSR_BKPT)
 #define CSR_READ    0x2D80      /* Read CSR address */
 #define CSR_WRITE   0x2C80      /* Write CSR address */
 
@@ -492,28 +559,33 @@ static int handle_write_memory(int sock, const char *data) {
 #define DBMR_READ   0x2D8F
 #define DBMR_WRITE  0x2C8F
 
-/* TDR bit definitions */
-#define TDR_TRC_HALT    (1 << 30)  /* Halt on trigger */
-#define TDR_LPC1_ANY    (3 << 28)  /* PC breakpoint 1 any */
-#define TDR_LPC_MASK    0x0F000000 /* PC breakpoint enable mask */
-#define TDR_EBL1        (1 << 13)  /* Enable breakpoint level 1 */
-#define TDR_EDLW1       (1 << 12)  /* Enable data/longword level 1 */
-#define TDR_EAI1        (1 << 11)  /* Enable address/instruction level 1 */
-#define TDR_EAR1        (1 << 10)  /* Enable address range level 1 */
-#define TDR_EPC1        (1 << 9)   /* Enable PC level 1 */
+/* TDR bit definitions (first-level trigger).
+ * TRC, L1EBL and L1EPC are confirmed on an MCF52233: a PC breakpoint
+ * written with TDR = 0x40002002 halts the processor at that address. */
+#define TDR_TRC_HALT    (1u << 30)  /* Trigger response: halt the processor */
+#define TDR_L1T         (1u << 14)  /* Level 1: OR the enabled conditions (0 = AND) */
+#define TDR_L1EBL       (1u << 13)  /* Level 1: enable breakpoint */
+#define TDR_L1EAR       (1u << 3)   /* Level 1: address inside ABLR..ABHR */
+#define TDR_L1EPC       (1u << 1)   /* Level 1: PC breakpoint (PBR0-PBR3) */
 
-/* Address comparison mode bits in TDR */
-#define TDR_EAL_MASK    (0x3 << 14) /* Address level comparison mode */
-#define TDR_EAL_INSIDE  (0x1 << 14) /* Trigger when inside range */
-#define TDR_EAL_OUTSIDE (0x2 << 14) /* Trigger when outside range */
-#define TDR_EAL_EXACT   (0x0 << 14) /* Trigger on exact address match */
+/* PBR0 has no valid bit, so an unused slot 0 holds an address no code runs at */
+#define PBR0_UNUSED     0xFFFFFFFEu
+/* PBR1-PBR3: bit 0 is the valid bit */
+#define PBR_VALID       0x00000001u
 
-/* Data/RW mode bits */
-#define TDR_DRW_READ    (1 << 21)  /* Match on read */
-#define TDR_DRW_WRITE   (1 << 20)  /* Match on write */
-#define TDR_DRW_RW      (3 << 20)  /* Match on read or write */
+/* AATR: which bus cycles an address breakpoint matches.
+ * SZM = 11 and TMM = 111 ignore the access size and the supervisor/user
+ * and code/data attributes; R selects read or write, RM ignores it.
+ *
+ * Writing AATR also loads its low byte into BAAR, the attributes the
+ * debug module uses for its own memory accesses. The TT/TM field must
+ * therefore stay at 0x05 (supervisor data): with TM = 0 the SRAM is not
+ * selected and RAM reads through the probe return zeros. */
+#define AATR_DEFAULT        0x0005u /* Reset value */
+#define AATR_ANY_SIZE_MODE  0x6705u
+#define AATR_RM             0x8000u /* Match reads and writes */
+#define AATR_R              0x0080u /* Match reads (0 = writes) */
 
-/* Breakpoint state tracking */
 #define MAX_HW_BREAKPOINTS 4
 static uint32_t hw_breakpoints[MAX_HW_BREAKPOINTS] = {0, 0, 0, 0};
 static int hw_breakpoint_used[MAX_HW_BREAKPOINTS] = {0, 0, 0, 0};
@@ -575,10 +647,10 @@ static int read_csr(uint32_t *value) {
 
 /* Write the Debug Module CSR */
 static int write_csr(uint32_t value) {
-    /* Use cmd_07_14_write_bdm_reg which uses the proper BDM register write protocol
-     * with window base 0x28800000 (command 07 14), not memory write (command 07 16)
-     */
-    return cmd_07_14_write_bdm_reg(g_usb_dev, CSR_WRITE, value);
+    int r = cmd_07_14_write_debug_reg(g_usb_dev, DEBUG_REG_CSR, value);
+    if (r != 0) return r;
+    /* Sync required after debug register writes */
+    return cmd_07_12(g_usb_dev, 0xFFFF);
 }
 
 /* Wait for target to halt with timeout */
@@ -593,6 +665,100 @@ static int wait_for_halt(int timeout_ms) {
         elapsed++;
     }
     return -1; /* Timeout */
+}
+
+/*
+ * Run control.
+ *
+ * - Mode 0xF8 on the probe is the halt request: it stops a running
+ *   processor (CSR then reads once with BKPT set). cmd_bdm_halt() alone
+ *   does not stop it, and cmd_bdm_freeze() does not report the state.
+ * - A plain CSR read does not disturb a running processor, so it is the
+ *   way to poll for a halt. Do not enter mode 0xF8 while polling.
+ */
+
+/* Halt the target (no effect if it is already halted) */
+static int target_halt(void) {
+    int r = cmd_enter_mode(g_usb_dev, 0xF8);
+    g_target_halted = 1;
+    return r;
+}
+
+/* Let the target run from its current PC */
+static int target_resume(void) {
+    uint32_t stale = 0;
+
+    cmd_enter_mode(g_usb_dev, 0xF8);
+    read_csr(&stale);  /* status bits clear on read; start polling from a clean CSR */
+    if (cmd_07_02_bdm_go(g_usb_dev) != 0) {
+        return -1;
+    }
+    g_target_halted = 0;
+    return 0;
+}
+
+/*
+ * Look for a Ctrl-C (0x03) from GDB without blocking.
+ * Returns 1 if GDB wants the target stopped, -1 if the connection is
+ * gone, 0 otherwise.
+ */
+static int client_interrupt_pending(int sock) {
+    for (;;) {
+        unsigned char c;
+        ssize_t n = recv(sock, &c, 1, MSG_DONTWAIT | MSG_PEEK);
+        if (n == 0) {
+            return -1;
+        }
+        if (n < 0) {
+            return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+        }
+        if (c == 0x03) {
+            recv(sock, &c, 1, MSG_DONTWAIT);
+            return 1;
+        }
+        if (c == '+' || c == '-') {
+            recv(sock, &c, 1, MSG_DONTWAIT);  /* stray ack */
+            continue;
+        }
+        return 1;  /* a packet while running: stop and let the main loop read it */
+    }
+}
+
+/*
+ * The debugger is letting go of the target (detach, kill, disconnect):
+ * disarm breakpoints and single-step, and let the firmware run so the
+ * board is not left frozen.
+ */
+static void target_release(void) {
+    if (!g_usb_dev) {
+        return;
+    }
+    if (!g_target_halted) {
+        return;  /* already running */
+    }
+
+    uint32_t csr = 0;
+    clear_debug_triggers();
+    if (read_csr(&csr) == 0 && (csr & CSR_SSM)) {
+        write_csr(csr & CSR_CONFIG_MASK & ~(uint32_t)(CSR_SSM | CSR_IPI));
+    }
+    if (target_resume() == 0) {
+        printf("Target released and running\n");
+    }
+}
+
+/* Send text as the reply to a 'monitor' command (hex-encoded for qRcmd) */
+static int send_monitor_text(int sock, const char *text) {
+    char hex[512];
+    size_t n = strlen(text);
+    if (n > (sizeof(hex) - 1) / 2) {
+        n = (sizeof(hex) - 1) / 2;
+    }
+    for (size_t i = 0; i < n; i++) {
+        snprintf(hex + i * 2, 3, "%02x", (unsigned char)text[i]);
+    }
+    hex[n * 2] = '\0';
+    return send_packet(sock, hex);
 }
 
 /*
@@ -656,6 +822,52 @@ static int write_tdr(uint32_t value) {
     return cmd_07_12(g_usb_dev, 0xFFFF);
 }
 
+/* Rewrite TDR from the breakpoints and the watchpoint that are active.
+ * TDR is write-only, so tdr_shadow keeps the value last written. */
+static int update_tdr(void) {
+    int any_bp = 0;
+    for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
+        if (hw_breakpoint_used[i]) {
+            any_bp = 1;
+        }
+    }
+    int any_wp = watchpoints[0].active;
+
+    uint32_t tdr = 0;
+    if (any_bp || any_wp) {
+        tdr = TDR_TRC_HALT | TDR_L1EBL;
+        if (any_bp) tdr |= TDR_L1EPC;
+        if (any_wp) tdr |= TDR_L1EAR;
+        if (any_bp && any_wp) tdr |= TDR_L1T;  /* either one triggers */
+    }
+
+    tdr_shadow = tdr;
+    return write_tdr(tdr);
+}
+
+/* Write one PC breakpoint slot. Slot 0 is PBR0 (no valid bit); slots 1-3
+ * are PBR1-PBR3, enabled by their valid bit. */
+static int write_pbr_slot(int slot, uint32_t addr, int enable) {
+    if (slot == 0) {
+        return write_pbr(0, enable ? addr : PBR0_UNUSED);
+    }
+    return write_pbr(slot, enable ? ((addr & ~PBR_VALID) | PBR_VALID) : 0);
+}
+
+/* Put the debug module's breakpoint registers into a known, disarmed state */
+static void clear_debug_triggers(void) {
+    for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
+        write_pbr_slot(i, 0, 0);
+        hw_breakpoints[i] = 0;
+        hw_breakpoint_used[i] = 0;
+    }
+    /* PBMR = 0: compare every bit of PBR0 */
+    cmd_07_14_write_debug_reg(g_usb_dev, DEBUG_REG_PBMR, 0);
+    cmd_07_12(g_usb_dev, 0xFFFF);
+    tdr_shadow = 0;
+    write_tdr(0);
+}
+
 /* Set a hardware breakpoint at the given address
  * Returns: breakpoint index (0-3) on success, -1 on failure
  */
@@ -674,37 +886,21 @@ static int set_hw_breakpoint(uint32_t addr) {
         return -1;
     }
 
-    /* Write the breakpoint address to PBRn
-     * NOTE: PBR registers are write-only - cannot verify!
-     */
-    printf("DEBUG: Writing PBR%d = 0x%08X (DRc=0x%02X)\n", slot, addr, pbr_reg[slot]);
-    if (write_pbr(slot, addr) != 0) {
+    if (write_pbr_slot(slot, addr, 1) != 0) {
         printf("Failed to write PBR%d\n", slot);
-        return -1;
-    }
-
-    /* Build TDR value to enable PC breakpoint triggering:
-     * - TRC_HALT: Halt processor on trigger (bit 30)
-     * - EBL1: Enable breakpoint level 1 (bit 13)
-     * - EPC1: Enable PC level 1 (bit 9)
-     * - Set LPC bits for which PBRs are active (bits 24-27)
-     *
-     * NOTE: TDR is write-only - we use the global tdr_shadow to track state
-     */
-    tdr_shadow |= TDR_TRC_HALT | TDR_EBL1 | TDR_EPC1;
-    /* Enable the specific PBR slot in bits 24-27 */
-    tdr_shadow |= (1 << (24 + slot));
-
-    printf("DEBUG: Writing TDR = 0x%08X (DRc=0x%02X)\n", tdr_shadow, DEBUG_REG_TDR);
-    if (write_tdr(tdr_shadow) != 0) {
-        printf("Failed to write TDR\n");
         return -1;
     }
 
     hw_breakpoints[slot] = addr;
     hw_breakpoint_used[slot] = 1;
-    printf("Hardware breakpoint %d set at 0x%08X (TDR=0x%08X)\n", slot, addr, tdr_shadow);
 
+    if (update_tdr() != 0) {
+        printf("Failed to write TDR\n");
+        hw_breakpoint_used[slot] = 0;
+        return -1;
+    }
+
+    printf("Hardware breakpoint %d set at 0x%08X (TDR=0x%08X)\n", slot, addr, tdr_shadow);
     return slot;
 }
 
@@ -726,32 +922,12 @@ static int clear_hw_breakpoint(uint32_t addr) {
         return -1;
     }
 
-    /* Clear the PBR register */
-    write_pbr(slot, 0);
-
-    /* Update TDR shadow to disable this breakpoint slot
-     * NOTE: TDR is write-only, so we use the shadow copy
-     */
-    tdr_shadow &= ~(1 << (24 + slot));
-
-    /* If no more breakpoints active, disable PC breakpoint triggering */
-    int any_active = 0;
-    for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
-        if (i != slot && hw_breakpoint_used[i]) {
-            any_active = 1;
-            break;
-        }
-    }
-    if (!any_active) {
-        tdr_shadow &= ~(TDR_EBL1 | TDR_EPC1);
-    }
-
-    write_tdr(tdr_shadow);
-
+    write_pbr_slot(slot, 0, 0);
     hw_breakpoints[slot] = 0;
     hw_breakpoint_used[slot] = 0;
-    printf("Hardware breakpoint %d cleared (was at 0x%08X)\n", slot, addr);
+    update_tdr();
 
+    printf("Hardware breakpoint %d cleared (was at 0x%08X)\n", slot, addr);
     return 0;
 }
 
@@ -891,12 +1067,23 @@ static void init_watchpoints(void) {
 
 /* Write Address Bound Low Register */
 static int write_ablr(uint32_t addr) {
-    return cmd_07_14_write_bdm_reg(g_usb_dev, ABLR_WRITE, addr);
+    int r = cmd_07_14_write_debug_reg(g_usb_dev, DEBUG_REG_ABLR, addr);
+    if (r != 0) return r;
+    return cmd_07_12(g_usb_dev, 0xFFFF);
 }
 
 /* Write Address Bound High Register */
 static int write_abhr(uint32_t addr) {
-    return cmd_07_14_write_bdm_reg(g_usb_dev, ABHR_WRITE, addr);
+    int r = cmd_07_14_write_debug_reg(g_usb_dev, DEBUG_REG_ABHR, addr);
+    if (r != 0) return r;
+    return cmd_07_12(g_usb_dev, 0xFFFF);
+}
+
+/* Write the Address Attribute Trigger Register */
+static int write_aatr(uint32_t value) {
+    int r = cmd_07_14_write_debug_reg(g_usb_dev, DEBUG_REG_AATR, value);
+    if (r != 0) return r;
+    return cmd_07_12(g_usb_dev, 0xFFFF);
 }
 
 /* Read Address Bound Low Register */
@@ -941,35 +1128,23 @@ static int set_watchpoint(uint32_t addr, uint32_t length, watchpoint_type_t type
         return -1;
     }
 
-    /* Configure TDR for address range watchpoint
-     * NOTE: TDR is write-only, so we use the global shadow copy
-     */
-
-    /* Set trigger to halt on address range match */
-    tdr_shadow |= TDR_TRC_HALT;    /* Halt processor on trigger */
-    tdr_shadow |= TDR_EBL1;        /* Enable breakpoint level 1 */
-    tdr_shadow |= TDR_EAR1;        /* Enable address range level 1 */
-    tdr_shadow |= TDR_EAL_INSIDE;  /* Trigger when address is inside range */
-
-    /* Set read/write mode based on watchpoint type */
-    tdr_shadow &= ~TDR_DRW_RW;     /* Clear R/W bits first */
+    /* Which bus cycles match: writes, reads, or both */
+    uint32_t aatr = AATR_ANY_SIZE_MODE;
     switch (type) {
         case WP_TYPE_WRITE:
-            tdr_shadow |= TDR_DRW_WRITE;
             break;
         case WP_TYPE_READ:
-            tdr_shadow |= TDR_DRW_READ;
+            aatr |= AATR_R;
             break;
         case WP_TYPE_ACCESS:
-            tdr_shadow |= TDR_DRW_RW;
+            aatr |= AATR_RM;
             break;
         default:
             printf("Invalid watchpoint type\n");
             return -1;
     }
-
-    if (write_tdr(tdr_shadow) != 0) {
-        printf("Failed to write TDR\n");
+    if (write_aatr(aatr) != 0) {
+        printf("Failed to write AATR\n");
         return -1;
     }
 
@@ -978,6 +1153,13 @@ static int set_watchpoint(uint32_t addr, uint32_t length, watchpoint_type_t type
     watchpoints[0].length = length;
     watchpoints[0].type = type;
     watchpoints[0].active = 1;
+
+    /* Arm the address-range trigger alongside any PC breakpoints */
+    if (update_tdr() != 0) {
+        printf("Failed to write TDR\n");
+        watchpoints[0].active = 0;
+        return -1;
+    }
 
     printf("Watchpoint set: 0x%08X-0x%08X (type=%d, TDR=0x%08X)\n",
            addr_low, addr_high, type, tdr_shadow);
@@ -1008,59 +1190,35 @@ static int clear_watchpoint(uint32_t addr, uint32_t length, watchpoint_type_t ty
     write_ablr(0);
     write_abhr(0);
 
-    /* Update TDR shadow to disable address range triggering
-     * NOTE: TDR is write-only, so we use the global shadow copy
-     */
-
-    /* Clear address range and R/W bits */
-    tdr_shadow &= ~TDR_EAR1;       /* Disable address range */
-    tdr_shadow &= ~TDR_EAL_MASK;   /* Clear address level mode */
-    tdr_shadow &= ~TDR_DRW_RW;     /* Clear R/W bits */
-
-    /* If no more breakpoints/watchpoints, disable triggering entirely */
-    int any_bp_active = 0;
-    for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
-        if (hw_breakpoint_used[i]) {
-            any_bp_active = 1;
-            break;
-        }
-    }
-    if (!any_bp_active) {
-        tdr_shadow &= ~(TDR_TRC_HALT | TDR_EBL1);
-    }
-
-    write_tdr(tdr_shadow);
-
     /* Clear tracking */
     watchpoints[0].addr = 0;
     watchpoints[0].length = 0;
     watchpoints[0].type = WP_TYPE_NONE;
     watchpoints[0].active = 0;
 
+    /* Disarm the address-range trigger; PC breakpoints stay armed */
+    update_tdr();
+    write_aatr(AATR_DEFAULT);
+
     printf("Watchpoint cleared at 0x%08X\n", addr);
     return 0;
 }
 
 /* Check if we hit a watchpoint (returns the watched address, or 0 if no hit) */
-static uint32_t check_watchpoint_hit(void) {
-    if (!watchpoints[0].active) {
+static uint32_t check_watchpoint_hit(uint32_t csr, uint32_t pc) {
+    if (!watchpoints[0].active || !(csr & CSR_TRG)) {
         return 0;
     }
 
-    /* NOTE: TDR is write-only, so we can't read it to check trigger status.
-     * Instead, we check our shadow copy to see if a watchpoint was armed.
-     * If the target halted and we have an active watchpoint with EAR1 set
-     * in our shadow, we assume the watchpoint triggered.
-     *
-     * In the future, we could potentially read CSR (which IS readable via BDM)
-     * to get more precise trigger information.
-     */
-    if ((tdr_shadow & TDR_EAR1) && (tdr_shadow & TDR_TRC_HALT)) {
-        printf("Watchpoint may have triggered at 0x%08X\n", watchpoints[0].addr);
-        return watchpoints[0].addr;
+    /* A hardware trigger with the PC on a PC breakpoint is that breakpoint */
+    for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
+        if (hw_breakpoint_used[i] && hw_breakpoints[i] == pc) {
+            return 0;
+        }
     }
 
-    return 0;
+    printf("Watchpoint triggered at 0x%08X\n", watchpoints[0].addr);
+    return watchpoints[0].addr;
 }
 
 /*
@@ -1172,99 +1330,66 @@ static int handle_continue(int sock, const char *data) {
         write_cpu_register(REG_PC, addr);
     }
 
-    /* Debug: read PC before continue */
-    uint32_t pc_before = 0;
-    cmd_read_pc(g_usb_dev, &pc_before);
-    printf("DEBUG continue: PC before GO = 0x%08X\n", pc_before);
+    if (target_resume() != 0) {
+        return send_error(sock, 5);  /* EIO */
+    }
 
-    /* Enter BDM mode 0xF8 and send BDM GO to resume target */
-    cmd_enter_mode(g_usb_dev, 0xF8);
-    int go_result = cmd_07_02_bdm_go(g_usb_dev);  /* BDM GO - start execution from current PC */
-    printf("DEBUG continue: BDM GO returned %d\n", go_result);
-    g_target_halted = 0;
+    /* Run until the processor halts by itself (hardware breakpoint,
+     * watchpoint, HALT instruction, fault) or GDB sends Ctrl-C. */
+    int sig = 5;  /* SIGTRAP */
+    uint32_t csr = 0;
+    int csr_errors = 0;
 
-    /* Give target time to start executing before polling for halt */
-    usleep(100000);  /* 100ms delay */
+    for (;;) {
+        usleep(5000);  /* 5ms between polls */
 
-    /* Wait for target to halt (breakpoint, exception, or user interrupt)
-     * Poll for halt status with timeout - target should halt on:
-     * - Hardware breakpoint (TDR trigger)
-     * - Software breakpoint (HALT instruction)
-     * - Exception
-     * - Manual halt (Ctrl-C)
-     */
-    int halted = 0;
-    for (int i = 0; i < 5000; i++) {  /* 5 second timeout */
-        usleep(1000);  /* 1ms between polls */
+        if (read_csr(&csr) != 0) {
+            if (++csr_errors >= 20) {
+                fprintf(stderr, "Continue: cannot read CSR, stopping the target\n");
+                csr = 0;
+                break;
+            }
+            continue;
+        }
+        csr_errors = 0;
 
-        uint8_t is_frozen = 0;
-        int poll_result = cmd_bdm_freeze(g_usb_dev, &is_frozen);
-
-        if (poll_result == 0 && is_frozen) {
-            printf("Target halted after %d ms (freeze detected)\n", i);
-            halted = 1;
+        if (csr & CSR_STATUS_MASK) {
+            printf("Target halted (CSR=0x%08X)\n", csr);
             break;
         }
 
-        /* Every 10ms, check CSR for BKPT bit (hardware breakpoint trigger).
-         * cmd_bdm_freeze() doesn't detect hardware breakpoint halts reliably,
-         * but CSR bit 24 (BKPT) is set when a hardware breakpoint triggers.
-         */
-        if ((i % 10) == 9) {
-            cmd_enter_mode(g_usb_dev, 0xF8);
-            uint32_t csr = 0;
-            if (read_csr(&csr) == 0) {
-                int bkpt_bit = (csr >> 24) & 1;
-                if (bkpt_bit) {
-                    printf("Target halted after %d ms (BKPT detected, CSR=0x%08X)\n", i, csr);
-                    halted = 1;
-                    break;
-                }
-            }
+        int irq = g_running ? client_interrupt_pending(sock) : 1;
+        if (irq < 0) {
+            printf("GDB went away while the target was running; leaving it running\n");
+            return -1;
+        }
+        if (irq > 0) {
+            printf("Interrupt: halting target\n");
+            sig = 2;  /* SIGINT */
+            csr = 0;
+            break;
         }
     }
 
-    if (!halted) {
-        /* Timeout - force halt */
-        printf("Continue timeout, forcing halt\n");
-        cmd_bdm_halt(g_usb_dev);
+    /* Halt request: stops the target after an interrupt, and is needed
+     * before register access in every case */
+    target_halt();
+    uint32_t discard = 0;
+    read_csr(&discard);  /* clear the BKPT status the halt request leaves */
 
-        /* Wait for target to actually halt */
-        usleep(10000);  /* 10ms delay */
-
-        /* Re-enter BDM mode after halt to enable register access */
-        cmd_enter_mode(g_usb_dev, 0xF8);
-
-        /* Verify target is now halted */
-        uint8_t is_frozen = 0;
-        for (int i = 0; i < 10; i++) {
-            cmd_bdm_freeze(g_usb_dev, &is_frozen);
-            if (is_frozen) break;
-            usleep(1000);
-        }
-        printf("DEBUG: After halt, is_frozen=%d\n", is_frozen);
-
-        /* Read CSR to see target state */
-        uint32_t csr = 0;
-        read_csr(&csr);
-        printf("DEBUG: CSR after halt = 0x%08X (HALT=%d, BKPT=%d)\n",
-               csr, (csr >> 25) & 1, (csr >> 24) & 1);
-
-        /* Debug: read PC after halt */
-        uint32_t pc_after = 0;
-        cmd_read_pc(g_usb_dev, &pc_after);
-        printf("DEBUG: PC after halt = 0x%08X\n", pc_after);
+    if (sig == 2) {
+        return send_packet(sock, "S02");
     }
 
-    g_target_halted = 1;
+    uint32_t pc = 0;
+    read_cpu_register(REG_PC, &pc);
 
     /* Check if we hit a watchpoint - report with watch reason */
-    uint32_t wp_addr = check_watchpoint_hit();
+    uint32_t wp_addr = check_watchpoint_hit(csr, pc);
     if (wp_addr != 0) {
         char response[64];
         /* GDB expects: T05watch:ADDR; for watchpoint hits */
         snprintf(response, sizeof(response), "T05watch:%x;", wp_addr);
-        printf("Watchpoint hit at 0x%08X\n", wp_addr);
         return send_packet(sock, response);
     }
 
@@ -1277,37 +1402,6 @@ static int handle_continue(int sock, const char *data) {
     return send_packet(sock, "S05");
 }
 
-/*
- * Reset BDM single-step capability using mode transition sequence.
- *
- * The Multilink USB-ML-12 firmware has an internal counter that limits single-step
- * operations to 2 before getting stuck. The sequence F8->F0->F8 resets this
- * counter. This is a workaround discovered through reverse engineering.
- *
- * The mode transitions don't affect CPU state (registers/memory) but do
- * affect the BDM controller state. PC is preserved by reading it before
- * and restoring it after the reset sequence.
- */
-static void reset_single_step_capability(void) {
-    uint32_t saved_pc;
-
-    /* Save current PC (mode transitions may affect it) */
-    read_cpu_register(REG_PC, &saved_pc);
-
-    /* Apply the magic reset sequence: F8 -> F0 -> F8 */
-    cmd_enter_mode(g_usb_dev, 0xF8);
-    cmd_enter_mode(g_usb_dev, 0xF0);
-    cmd_enter_mode(g_usb_dev, 0xF8);
-
-    /* Restore PC */
-    write_cpu_register(REG_PC, saved_pc);
-
-    /* Reset step counter */
-    g_step_count = 0;
-
-    printf("BDM single-step capability reset (PC=0x%08X)\n", saved_pc);
-}
-
 /* Handle 's' - single step */
 static int handle_step(int sock, const char *data) {
     /* Optional: step from address if specified */
@@ -1316,102 +1410,30 @@ static int handle_step(int sock, const char *data) {
         write_cpu_register(REG_PC, addr);
     }
 
-    /*
-     * BDM single-step workaround: The Multilink USB-ML-12 firmware has a 2-step
-     * limit before getting stuck. Reset the BDM state every 2 steps.
-     */
-    if (g_step_count >= 2) {
-        reset_single_step_capability();
-    }
-
-    printf("Single stepping... (step %d)\n", g_step_count + 1);
-
-    /* Read PC before step */
-    uint32_t pc_before = 0;
-    read_cpu_register(REG_PC, &pc_before);
-    printf("PC before step: 0x%08X\n", pc_before);
-
-    /* ColdFire single step sequence:
-     * 1. Read current CSR
-     * 2. Set SSM (Single Step Mode) bit
-     * 3. Write CSR
-     * 4. Execute GO command
-     * 5. Wait for target to halt
-     * 6. Clear SSM bit
-     */
-
-    /* Step 1: Read current CSR */
+    /* ColdFire single step: set CSR[SSM], GO, and the processor halts
+     * by itself after one instruction. IPI keeps a pending interrupt
+     * from being taken instead of the instruction. */
     uint32_t csr = 0;
     if (read_csr(&csr) != 0) {
-        printf("Failed to read CSR\n");
-        return send_packet(sock, "S05"); /* Report halt anyway */
+        return send_error(sock, 5);  /* EIO */
     }
-    printf("CSR before step: 0x%08X\n", csr);
+    uint32_t config = csr & CSR_CONFIG_MASK;
 
-    /* Step 2-3: Set SSM bit and write */
-    csr |= CSR_SSM;
-    if (write_csr(csr) != 0) {
-        printf("Failed to write CSR with SSM\n");
-        return send_packet(sock, "S05");
+    if (write_csr(config | CSR_SSM | CSR_IPI) != 0) {
+        return send_error(sock, 5);
     }
 
-    /* Step 4: Execute GO */
+    cmd_enter_mode(g_usb_dev, 0xF8);
     cmd_07_02_bdm_go(g_usb_dev);
+    usleep(1000);  /* one instruction takes far less than this */
 
-    /* Step 5: Wait for auto-halt (single-step mode should halt after one instruction)
-     * The ColdFire should automatically halt when SSM is set, but we need to
-     * poll to detect when it happens
-     */
-    int halted = 0;
-    for (int i = 0; i < 100; i++) {  /* Up to 100ms timeout */
-        usleep(1000);  /* 1ms between checks */
-        uint8_t is_frozen = 0;
-        cmd_bdm_freeze(g_usb_dev, &is_frozen);
-        if (is_frozen) {
-            printf("Target halted after %d ms\n", i + 1);
-            halted = 1;
-            break;
-        }
-    }
+    /* The processor is already halted; the request makes sure of it and
+     * is needed before register access */
+    target_halt();
+    read_csr(&csr);     /* clear halt status */
+    write_csr(config);  /* SSM off again */
 
-    /* Force halt if auto-halt didn't work */
-    if (!halted) {
-        printf("Auto-halt timeout, forcing halt\n");
-        cmd_bdm_halt(g_usb_dev);
-    }
-
-    /* Step 6: Clear SSM bit */
-    if (read_csr(&csr) == 0) {
-        csr &= ~CSR_SSM;
-        write_csr(csr);
-        printf("CSR after step: 0x%08X\n", csr);
-    }
-
-    /* Read PC after step and report */
-    uint32_t pc_after = 0;
-    read_cpu_register(REG_PC, &pc_after);
-    printf("PC after step: 0x%08X\n", pc_after);
-
-    if (pc_after == pc_before) {
-        printf("WARNING: PC did not advance! Instruction at PC may be invalid.\n");
-        /* Read instruction at PC for debugging */
-        uint32_t opcode = 0;
-        cmd_read_memory_long_addr(g_usb_dev, pc_before, &opcode);
-        printf("Opcode at PC: 0x%08X\n", opcode);
-        if (opcode == 0xFFFFFFFF) {
-            printf("  -> Erased flash (no valid code)\n");
-        } else if (opcode == 0x00000000) {
-            printf("  -> Zero/uninitialized memory\n");
-        }
-    } else {
-        printf("PC advanced by %d bytes\n", (int)(pc_after - pc_before));
-    }
-
-    /* Increment step counter for BDM reset workaround */
-    g_step_count++;
-
-    g_target_halted = 1;
-    return send_packet(sock, "S05"); /* SIGTRAP - stepped */
+    return send_packet(sock, "S05");  /* SIGTRAP - stepped */
 }
 
 /* Handle '?' - query halt reason */
@@ -1460,35 +1482,11 @@ static int handle_query(int sock, const char *data) {
             return send_error(sock, 2);
         }
 
-        /* Read memory from target in chunks
-         * cmd_0717 uses 6-byte-per-4-byte format (1.5x expansion)
-         * with 256-byte USB buffer, max actual data is ~160 bytes
-         * Use 128 bytes to be safe
-         */
-        #define MAX_READ_CHUNK 128
-        uint32_t offset = 0;
-        int chunk_num = 0;
-        while (offset < length) {
-            uint32_t chunk = length - offset;
-            if (chunk > MAX_READ_CHUNK) {
-                chunk = MAX_READ_CHUNK;
-            }
-            int r = cmd_0717_read_memory(g_usb_dev, addr + offset, chunk, buffer + offset, chunk);
-            if (r != 0) {
-                fprintf(stderr, "qCRC: Failed to read memory at 0x%08X\n", addr + offset);
-                free(buffer);
-                return send_error(sock, 3);
-            }
-            /* Debug: show first 16 bytes of each chunk for first few chunks */
-            if (chunk_num < 4 && addr == 0) {
-                printf("qCRC: Chunk %d @ 0x%08X: ", chunk_num, addr + offset);
-                for (int i = 0; i < 16 && i < (int)chunk; i++) {
-                    printf("%02X ", buffer[offset + i]);
-                }
-                printf("\n");
-            }
-            offset += chunk;
-            chunk_num++;
+        /* Read memory from target in chunks the probe can handle */
+        if (target_read_memory(addr, buffer, length) != 0) {
+            fprintf(stderr, "qCRC: Failed to read memory at 0x%08X\n", addr);
+            free(buffer);
+            return send_error(sock, 3);
         }
 
         /* Debug: show first 32 bytes of read data */
@@ -1580,56 +1578,49 @@ static int handle_query(int sock, const char *data) {
 
         printf("Monitor command: '%s'\n", cmd_buf);
 
-        if (strcmp(cmd_buf, "reset") == 0 || strcmp(cmd_buf, "reset halt") == 0) {
-            /* Reset target - set PC and SP from vector table */
-            printf("Monitor reset...\n");
-            fflush(stdout);
-
-            /* Try to read reset vectors from flash */
+        if (strcmp(cmd_buf, "reset") == 0 || strcmp(cmd_buf, "reset halt") == 0 ||
+            strcmp(cmd_buf, "reset run") == 0) {
+            /* Hardware reset through the probe. "reset" and "reset halt"
+             * leave the target halted at its reset vector; "reset run"
+             * lets it run. GDB does not know the registers changed: use
+             * "flushregs" before looking at them. */
+            int run = (strcmp(cmd_buf, "reset run") == 0);
             uint32_t reset_sp = 0, reset_pc = 0;
-            cmd_read_memory_long_addr(g_usb_dev, 0x0, &reset_sp);
-            cmd_read_memory_long_addr(g_usb_dev, 0x4, &reset_pc);
-            printf("Vectors: SP=0x%08X, PC=0x%08X\n", reset_sp, reset_pc);
+            char text[96];
 
-            /* Use cached values or defaults if flash read fails */
-            if (reset_pc == 0xFFFFFFFF || reset_pc == 0) {
-                reset_pc = g_cached_pc ? g_cached_pc : 0x400;
-                printf("Using fallback PC=0x%08X\n", reset_pc);
-            }
-            if (reset_sp == 0xFFFFFFFF || reset_sp == 0) {
-                reset_sp = g_cached_sp ? g_cached_sp : 0x20008000;
-                printf("Using fallback SP=0x%08X\n", reset_sp);
-            }
+            printf("Monitor %s...\n", cmd_buf);
             fflush(stdout);
 
-            /* Set SP (A7) - BDM store register is 0x018F for active A7 */
-            /* We're in supervisor mode, so A7 = SSP */
-            cmd_07_14_write_bdm_reg(g_usb_dev, 0x018F, reset_sp);
-
-            /* Set PC last (includes sync) */
-            cmd_write_pc(g_usb_dev, reset_pc);
-
-            g_target_halted = 1;
-            printf("Reset complete: PC=0x%08X, SP=0x%08X\n", reset_pc, reset_sp);
-            fflush(stdout);
-
-            /* Send "Reset OK\n" as hex */
-            return send_packet(sock, "5265736574204f4b0a");
+            if (target_reset_halt(&reset_sp, &reset_pc) != 0) {
+                return send_monitor_text(sock, "Reset failed\n");
+            }
+            if (reset_pc == 0) {
+                return send_monitor_text(sock, "Reset OK, halted (no valid reset vectors in flash)\n");
+            }
+            if (run) {
+                if (target_resume() != 0) {
+                    return send_monitor_text(sock, "Reset OK, but the target could not be started\n");
+                }
+                snprintf(text, sizeof(text), "Reset OK, running from PC=0x%08X\n", reset_pc);
+            } else {
+                snprintf(text, sizeof(text), "Reset OK, halted at PC=0x%08X SP=0x%08X\n",
+                         reset_pc, reset_sp);
+            }
+            return send_monitor_text(sock, text);
         }
         else if (strcmp(cmd_buf, "halt") == 0) {
             /* Halt target */
             printf("Halting target...\n");
-            cmd_bdm_halt(g_usb_dev);
-            g_target_halted = 1;
-            return send_packet(sock, "4f4b0a");  /* "OK\n" */
+            target_halt();
+            return send_monitor_text(sock, "OK\n");
         }
         else if (strcmp(cmd_buf, "go") == 0) {
             /* Resume target execution */
             printf("Resuming target...\n");
-            cmd_enter_mode(g_usb_dev, 0xF8);
-            cmd_07_02_bdm_go(g_usb_dev);
-            g_target_halted = 0;
-            return send_packet(sock, "4f4b0a");  /* "OK\n" */
+            if (target_resume() != 0) {
+                return send_monitor_text(sock, "Failed to start the target\n");
+            }
+            return send_monitor_text(sock, "OK\n");
         }
         else {
             /* Unknown command */
@@ -1958,12 +1949,14 @@ static int process_command(int sock, const char *cmd, int len) {
         case 'z':
             return handle_remove_breakpoint(sock, cmd + 1);
         case 'k':
-            /* Kill request */
+            /* Kill request: there is no process to kill, so let the board run */
             printf("Kill request received\n");
+            target_release();
             return 0;
         case 'D':
-            /* Detach */
+            /* Detach: GDB lets go of the target, which carries on running */
             printf("Detach request received\n");
+            target_release();
             return send_ok(sock);
         default:
             /* Unknown command - empty response */
@@ -2012,7 +2005,9 @@ static int handle_client(int sock) {
             /* Handle interrupt character (Ctrl-C) */
             if (*ptr == 0x03) {
                 printf("Interrupt received\n");
-                g_target_halted = 1;
+                if (!g_target_halted) {
+                    target_halt();
+                }
                 send_packet(sock, "S02");  /* SIGINT */
                 ptr++;
                 continue;
@@ -2120,24 +2115,62 @@ static int init_target(void) {
     /* Initialize watchpoint tracking */
     init_watchpoints();
 
-    /* Clear any existing hardware breakpoints */
-    for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
-        write_pbr(i, 0);
-        hw_breakpoints[i] = 0;
-        hw_breakpoint_used[i] = 0;
-    }
-
-    /* Clear address range registers (watchpoints) */
+    /* Disarm PC breakpoints, the watchpoint range and all triggers */
+    clear_debug_triggers();
     write_ablr(0);
     write_abhr(0);
-
-    /* Clear TDR to disable all triggers */
-    write_tdr(0);
+    write_aatr(AATR_DEFAULT);
 
     printf("Target initialized (flash size: %u KB)\n", flash_size);
     printf("Hardware breakpoints: %d available\n", MAX_HW_BREAKPOINTS);
     printf("Software breakpoints: %d available\n", MAX_SW_BREAKPOINTS);
     printf("Watchpoints: %d available\n", MAX_WATCHPOINTS);
+    return 0;
+}
+
+/*
+ * Hardware reset. The probe's initialisation sequence pulses the reset
+ * line with a halt request held, so the target comes out of reset halted
+ * and its peripherals are in their reset state. SP and PC are then loaded
+ * from the reset vectors, as the processor would have done.
+ *
+ * @param sp_out  Reset SP, or 0 if flash holds no valid vectors (may be NULL)
+ * @param pc_out  Reset PC, or 0 if flash holds no valid vectors (may be NULL)
+ * @return        0 on success (target halted), -1 if the reset failed
+ */
+static int target_reset_halt(uint32_t *sp_out, uint32_t *pc_out) {
+    uint32_t sp = 0, pc = 0;
+    uint8_t v[8];
+
+    if (sp_out) *sp_out = 0;
+    if (pc_out) *pc_out = 0;
+
+    if (init_target() != 0) {
+        return -1;
+    }
+    g_target_halted = 1;
+
+    if (target_read_memory(0x0, v, sizeof(v)) == 0) {
+        sp = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) | ((uint32_t)v[2] << 8) | v[3];
+        pc = ((uint32_t)v[4] << 24) | ((uint32_t)v[5] << 16) | ((uint32_t)v[6] << 8) | v[7];
+    }
+
+    /* An erased or missing vector table cannot be started from */
+    if (pc == 0xFFFFFFFF || pc == 0 || (pc & 1) || sp == 0xFFFFFFFF || sp == 0) {
+        printf("Reset: no valid reset vectors in flash (SP=0x%08X, PC=0x%08X)\n", sp, pc);
+        return 0;
+    }
+
+    if (write_cpu_register(REG_A7, sp) != 0 || write_cpu_register(REG_PC, pc) != 0) {
+        fprintf(stderr, "Reset: failed to load SP and PC\n");
+        return -1;
+    }
+    g_cached_sp = sp;
+    g_cached_pc = pc;
+
+    printf("Reset: halted at PC=0x%08X, SP=0x%08X\n", pc, sp);
+    if (sp_out) *sp_out = sp;
+    if (pc_out) *pc_out = pc;
     return 0;
 }
 
@@ -2169,6 +2202,8 @@ static void print_usage(const char *prog) {
     printf("  -p, --port <port>      TCP port for GDB (default: %d)\n", DEFAULT_PORT);
     printf("  -f, --flashloader <path>  Path to flashloader.elf\n");
     printf("  -v, --verify           Verify after programming\n");
+    printf("  --no-run               Leave the target halted after programming\n");
+    printf("                         (default: start the new firmware)\n");
     printf("  --base <addr>          Base address for .bin files (default: 0x00000000)\n");
     printf("  -h, --help             Show this help\n");
     printf("\n");
@@ -2212,7 +2247,7 @@ cleanup:
 }
 
 /* Mode 2: Program file */
-static int do_program_file(const char *filename, uint32_t base_addr, int verify) {
+static int do_program_file(const char *filename, uint32_t base_addr, int verify, int run) {
     gpl_flash_state_t flash;
     loaded_file_t file;
     int ret = -1;
@@ -2225,6 +2260,7 @@ static int do_program_file(const char *filename, uint32_t base_addr, int verify)
     /* Load file */
     if (file_load(filename, base_addr, &file) != 0) {
         fprintf(stderr, "Failed to load file '%s'\n", filename);
+        target_release();  /* nothing was erased: let the existing firmware run */
         return -1;
     }
 
@@ -2236,6 +2272,7 @@ static int do_program_file(const char *filename, uint32_t base_addr, int verify)
         fprintf(stderr, "Error: File extends beyond flash (0x%08X > 0x%08X)\n",
                 file.max_addr, FLASH_SIZE);
         file_free(&file);
+        target_release();  /* nothing was erased: let the existing firmware run */
         return -1;
     }
 
@@ -2275,6 +2312,21 @@ static int do_program_file(const char *filename, uint32_t base_addr, int verify)
 cleanup:
     gpl_flash_cleanup(&flash);
     file_free(&file);
+
+    /* Reset the target and start the new firmware, so the board does not
+     * need a power cycle */
+    if (ret == 0 && run) {
+        uint32_t reset_sp = 0, reset_pc = 0;
+        if (target_reset_halt(&reset_sp, &reset_pc) != 0) {
+            fprintf(stderr, "  Target reset failed; firmware not started\n");
+        } else if (reset_pc == 0) {
+            printf("  Not starting target: no valid reset vectors in flash\n");
+        } else if (target_resume() != 0) {
+            fprintf(stderr, "  Failed to start target\n");
+        } else {
+            printf("  Target reset and started: PC=0x%08X, SP=0x%08X\n", reset_pc, reset_sp);
+        }
+    }
     return ret;
 }
 
@@ -2283,6 +2335,7 @@ int main(int argc, char *argv[]) {
     operation_mode_t mode = MODE_GDB;
     const char *program_file = NULL;
     int verify = 0;
+    int run_after_program = 1;
     uint32_t base_addr = 0x00000000;
 
     /* Parse arguments */
@@ -2308,6 +2361,8 @@ int main(int argc, char *argv[]) {
             }
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verify") == 0) {
             verify = 1;
+        } else if (strcmp(argv[i], "--no-run") == 0) {
+            run_after_program = 0;
         } else if (strcmp(argv[i], "--base") == 0) {
             if (i + 1 < argc) {
                 base_addr = strtoul(argv[++i], NULL, 0);
@@ -2338,8 +2393,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Initialize target */
-    if (init_target() != 0) {
+    /* Initialize target: hardware reset, halted at its reset vector */
+    if (target_reset_halt(NULL, NULL) != 0) {
         cleanup();
         return 1;
     }
@@ -2350,7 +2405,7 @@ int main(int argc, char *argv[]) {
         cleanup();
         return ret;
     } else if (mode == MODE_PROGRAM) {
-        int ret = do_program_file(program_file, base_addr, verify);
+        int ret = do_program_file(program_file, base_addr, verify, run_after_program);
         cleanup();
         return ret;
     }
@@ -2440,7 +2495,13 @@ int main(int argc, char *argv[]) {
         close(g_client_socket);
         g_client_socket = -1;
         printf("GDB disconnected\n");
+
+        /* Do not leave the board frozen when the debugger goes away */
+        target_release();
     }
+
+    /* Server shutting down: do not leave the board frozen */
+    target_release();
 
     cleanup();
     printf("Goodbye!\n");
