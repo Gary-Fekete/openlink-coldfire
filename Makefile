@@ -12,13 +12,19 @@ SHAREDIR = $(PREFIX)/share/openlink-coldfire
 
 # Source files
 SRCDIR = src
-SOURCES = $(SRCDIR)/m68k-gdbserver.c $(SRCDIR)/openlink_protocol.c $(SRCDIR)/elf_loader.c $(SRCDIR)/flash_gpl.c $(SRCDIR)/file_loader.c
-HEADERS = $(SRCDIR)/openlink_protocol.h $(SRCDIR)/elf_loader.h $(SRCDIR)/flash_gpl.h $(SRCDIR)/file_loader.h
+SOURCES = $(SRCDIR)/m68k-gdbserver.c $(SRCDIR)/openlink_protocol.c $(SRCDIR)/elf_loader.c $(SRCDIR)/flash_gpl.c $(SRCDIR)/file_loader.c $(SRCDIR)/crc32.c
+HEADERS = $(SRCDIR)/openlink_protocol.h $(SRCDIR)/elf_loader.h $(SRCDIR)/flash_gpl.h $(SRCDIR)/file_loader.h $(SRCDIR)/crc32.h
 
 # Target binary
 TARGET = m68k-gdbserver
 
-.PHONY: all clean install uninstall install-udev install-templates flashloader
+# Host tests (file loader + CRC; no cross toolchain or hardware needed)
+TESTDIR = tests
+TEST_BIN = build/test_file_loader
+TEST_SOURCES = $(TESTDIR)/test_file_loader.c $(SRCDIR)/file_loader.c $(SRCDIR)/crc32.c
+TEST_HEADERS = $(SRCDIR)/file_loader.h $(SRCDIR)/crc32.h
+
+.PHONY: all clean install uninstall install-udev install-templates flashloader test
 
 all: flashloader $(TARGET)
 
@@ -29,8 +35,16 @@ flashloader:
 $(TARGET): $(SOURCES) $(HEADERS) flashloader
 	$(CC) $(CFLAGS) -o $@ $(SOURCES) $(LDFLAGS)
 
+# Host tests for the file loader and CRC (no cross toolchain or hardware needed)
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+$(TEST_BIN): $(TEST_SOURCES) $(TEST_HEADERS)
+	@mkdir -p build
+	$(CC) -Wall -Wextra -O2 -g -fsanitize=address,undefined -fno-sanitize-recover -I$(SRCDIR) -o $@ $(TEST_SOURCES)
+
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(TEST_BIN)
 	$(MAKE) -C flashloader clean
 
 install: $(TARGET) install-udev install-templates
@@ -71,6 +85,7 @@ help:
 	@echo "Build Targets:"
 	@echo "  all              - Build m68k-gdbserver"
 	@echo "  flashloader      - Build flashloader only"
+	@echo "  test             - Build and run host tests (file loader + CRC)"
 	@echo "  clean            - Remove build artifacts"
 	@echo ""
 	@echo "Installation (requires root):"

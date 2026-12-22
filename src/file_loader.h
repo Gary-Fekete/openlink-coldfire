@@ -15,6 +15,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Maximum allowed address span of a loaded image (16 MiB).
+ * Images larger than this are rejected by file_load() and
+ * file_get_contiguous() refuses spans larger than this. */
+#define FILE_MAX_SPAN 0x01000000u
+
 /* File format types */
 typedef enum {
     FILE_FORMAT_UNKNOWN,
