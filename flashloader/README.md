@@ -22,7 +22,12 @@ make
 
 This generates:
 - `flashloader.bin` - Raw binary to load to target
-- `../src/flashloader_binary.h` - C header for embedding in GDB server
+- `../src/flashloader_binary.h` - C header with the binary, built into the GDB server
+
+`flashloader_binary.h` is committed, so the server can be built, and can program
+flash, on a machine without the m68k-elf toolchain. After changing `flashloader.c`,
+rebuild here and commit the regenerated header. The server uses this built-in image
+unless a flashloader ELF is named with `-f`.
 
 ## Memory Layout
 

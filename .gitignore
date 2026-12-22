@@ -10,9 +10,6 @@ flashloader/*.bin
 flashloader/*.lst
 flashloader/*.map
 
-# Generated header (regenerated from flashloader.elf)
-src/flashloader_binary.h
-
 # Template build directories
 templates/vscode/build/
 templates/eclipse/Debug/

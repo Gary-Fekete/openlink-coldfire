@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include "elf_loader.h"
 #include "openlink_protocol.h"
+#include "flashloader_binary.h"  /* the flashloader image built into the server */
 
 /* ELF32 Header (big-endian) */
 typedef struct {
@@ -364,21 +365,49 @@ static int wait_for_flashloader_halt(libusb_device_handle *handle, int timeout_s
     return -1;
 }
 
+/*
+ * Use the flashloader image built into this program
+ * (src/flashloader_binary.h, generated from flashloader/flashloader.c).
+ */
+static int builtin_flashloader_load(elf_info_t *info) {
+    _Static_assert(sizeof(flashloader_binary) == FLASHLOADER_SIZE,
+                   "flashloader_binary.h: size does not match the image");
+
+    memset(info, 0, sizeof(*info));
+    info->data = malloc(sizeof(flashloader_binary));  /* released by elf_free() */
+    if (!info->data) {
+        fprintf(stderr, "Flash: Out of memory\n");
+        return -1;
+    }
+    memcpy(info->data, flashloader_binary, sizeof(flashloader_binary));
+    info->data_size = sizeof(flashloader_binary);
+    info->load_addr = FLASHLOADER_LOAD_ADDR;
+    info->entry_point = FLASHLOADER_ENTRY_POINT;
+    return 0;
+}
+
 int simple_flash_init(libusb_device_handle *handle, const char *elf_path,
                       simple_flash_state_t *state) {
-    if (!handle || !elf_path || !state) {
+    if (!handle || !state) {
         return -1;
     }
 
     memset(state, 0, sizeof(*state));
 
-    /* Load the ELF file */
-    if (elf_load_file(elf_path, &state->elf) != 0) {
-        fprintf(stderr, "Flash: Failed to load %s\n", elf_path);
-        return -1;
+    if (elf_path) {
+        /* A flashloader file was named: load that ELF */
+        if (elf_load_file(elf_path, &state->elf) != 0) {
+            fprintf(stderr, "Flash: Failed to load %s\n", elf_path);
+            return -1;
+        }
+        DBG("Flash: Loaded flashloader ELF (entry 0x%08X)\n", state->elf.entry_point);
+    } else {
+        if (builtin_flashloader_load(&state->elf) != 0) {
+            return -1;
+        }
+        DBG("Flash: Using the built-in flashloader (entry 0x%08X, %u bytes)\n",
+            state->elf.entry_point, state->elf.data_size);
     }
-
-    DBG("Flash: Loaded flashloader ELF (entry 0x%08X)\n", state->elf.entry_point);
     return 0;
 }
 

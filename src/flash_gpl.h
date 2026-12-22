@@ -18,11 +18,6 @@
 #define FLASH_SECTOR_SIZE    0x800      /* 2KB erase/program chunk size */
 #define FLASH_NUM_SECTORS    128        /* 256KB / 2KB */
 
-/* Default flashloader path (relative to executable or working directory) */
-#define DEFAULT_FLASHLOADER_PATH "flashloader/flashloader.elf"
-/* Installed flashloader path (system-wide installation) */
-#define INSTALLED_FLASHLOADER_PATH "/usr/local/share/openlink-coldfire/flashloader/flashloader.elf"
-
 /* Include elf_loader for simple_flash_state_t */
 #include "elf_loader.h"
 
@@ -43,7 +38,7 @@ typedef struct {
  *
  * @param state          Flash state structure (caller allocated)
  * @param handle         USB device handle
- * @param flashloader    Path to flashloader.elf (NULL for default)
+ * @param flashloader    Path to a flashloader.elf, or NULL for the one built into the server
  * @return               0 on success, -1 on error
  */
 int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,

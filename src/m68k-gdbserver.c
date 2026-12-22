@@ -76,6 +76,8 @@ static libusb_device_handle *g_usb_dev = NULL;
 static int g_server_socket = -1;
 static int g_client_socket = -1;
 static volatile int g_running = 1;
+/* Flashloader ELF named with -f, or NULL to use the one built into the server */
+static const char *g_flashloader_path = NULL;
 static int g_target_halted = 1;
 
 /* Hardware reset through the probe; defined after init_target() */
@@ -1191,7 +1193,7 @@ static uint32_t check_watchpoint_hit(uint32_t csr, uint32_t pc) {
 
 /*
  * GPL Flashloader Implementation
- * Uses the ELF-based flashloader from flashloader/flashloader.elf
+ * Uses the flashloader built into the server (or the ELF named with -f)
  */
 
 /* Initialize flashloader (must be called before erase/program) */
@@ -1202,7 +1204,7 @@ static int flash_init_loader(void) {
 
     printf("Flash: Initializing GPL flashloader...\n");
 
-    int r = gpl_flash_init(&flash_state.gpl_state, g_usb_dev, NULL);
+    int r = gpl_flash_init(&flash_state.gpl_state, g_usb_dev, g_flashloader_path);
     if (r != 0) {
         printf("Flash: GPL flashloader init failed\n");
         return -1;
@@ -2151,7 +2153,7 @@ static void print_usage(const char *prog) {
     printf("\n");
     printf("Options:\n");
     printf("  -p, --port <port>      TCP port for GDB (default: %d)\n", DEFAULT_PORT);
-    printf("  -f, --flashloader <path>  Path to flashloader.elf\n");
+    printf("  -f, --flashloader <path>  Use this flashloader.elf instead of the built-in one\n");
     printf("  -v, --verify           Verify after programming\n");
     printf("  --no-run               Leave the target halted after programming\n");
     printf("                         (default: start the new firmware)\n");
@@ -2177,7 +2179,7 @@ static int do_erase_only(void) {
     printf("  Erasing entire flash (256KB)\n");
     printf("==============================================\n\n");
 
-    if (gpl_flash_init(&flash, g_usb_dev, NULL) != 0) {
+    if (gpl_flash_init(&flash, g_usb_dev, g_flashloader_path) != 0) {
         fprintf(stderr, "Failed to initialize flashloader\n");
         return -1;
     }
@@ -2229,9 +2231,17 @@ static int do_program_file(const char *filename, uint32_t base_addr, int verify,
     }
 
     /* Initialize flashloader */
-    if (gpl_flash_init(&flash, g_usb_dev, NULL) != 0) {
+    if (gpl_flash_init(&flash, g_usb_dev, g_flashloader_path) != 0) {
         fprintf(stderr, "Failed to initialize flashloader\n");
         file_free(&file);
+
+        /* Nothing was erased: restart the existing firmware from a reset,
+         * since the attempt may have used the target's RAM */
+        uint32_t reset_sp = 0, reset_pc = 0;
+        if (target_reset_halt(&reset_sp, &reset_pc) == 0 && reset_pc != 0 &&
+            target_resume() == 0) {
+            printf("  Flash not touched; existing firmware restarted\n");
+        }
         return -1;
     }
 
@@ -2323,8 +2333,7 @@ int main(int argc, char *argv[]) {
             }
         } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--flashloader") == 0) {
             if (i + 1 < argc) {
-                /* Flashloader path - currently ignored, uses default */
-                i++;
+                g_flashloader_path = argv[++i];
             }
         } else if (argv[i][0] != '-') {
             /* Positional argument - treat as file for programming */

@@ -82,10 +82,10 @@ typedef struct {
 
 /*
  * Initialize simple flashloader system
- * Loads flashloader.elf and prepares for flash operations
+ * Takes the built-in flashloader, or loads a flashloader.elf, and prepares for flash operations
  *
  * @param handle    USB device handle
- * @param elf_path  Path to flashloader.elf
+ * @param elf_path  Path to flashloader.elf, or NULL for the built-in flashloader
  * @param state     Output: state structure (caller manages lifetime)
  * @return          0 on success, -1 on error
  */

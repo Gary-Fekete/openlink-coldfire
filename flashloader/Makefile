@@ -48,6 +48,10 @@ $(HEADER): $(TARGET).bin
 	@echo " * Auto-generated from flashloader.c - DO NOT EDIT" >> $(HEADER)
 	@echo " * Rebuild with: cd flashloader && make" >> $(HEADER)
 	@echo " *" >> $(HEADER)
+	@echo " * This file is committed, so that the server can be built and can" >> $(HEADER)
+	@echo " * program flash without the m68k-elf toolchain. Commit it again" >> $(HEADER)
+	@echo " * whenever a rebuild changes it." >> $(HEADER)
+	@echo " *" >> $(HEADER)
 	@echo " * Load address: 0x20000500" >> $(HEADER)
 	@echo " * Entry point:  0x20000500 (_start)" >> $(HEADER)
 	@echo " */" >> $(HEADER)
@@ -93,6 +97,7 @@ size: $(TARGET).elf
 	$(SIZE) $<
 
 clean:
-	rm -f $(TARGET).elf $(TARGET).bin $(TARGET).lst $(HEADER)
+	# $(HEADER) is committed (the server builds from it without this toolchain): keep it
+	rm -f $(TARGET).elf $(TARGET).bin $(TARGET).lst
 
 .PHONY: all clean size

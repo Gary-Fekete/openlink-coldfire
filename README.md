@@ -36,7 +36,7 @@ All variants: 256KB Flash, 32KB SRAM
 
 - Linux (tested on Arch Linux, should work on Debian/Ubuntu/Fedora)
 - libusb-1.0
-- m68k-elf-gcc toolchain (for building target code)
+- m68k-elf-gcc toolchain (for building firmware; the server itself builds without it)
 - m68k-elf-gdb (for debugging)
 
 ### Installing Dependencies

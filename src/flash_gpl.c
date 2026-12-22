@@ -23,31 +23,14 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
     memset(state, 0, sizeof(*state));
     state->usb_handle = handle;
 
-    /* Use default path if not specified, with fallback to installed location */
+    /* The flashloader is built into the server. A file is used only when
+     * one is named with -f / --flashloader. */
     if (flashloader) {
         state->flashloader_path = strdup(flashloader);
-    } else {
-        /* Try default path first (relative to current directory) */
-        FILE *test = fopen(DEFAULT_FLASHLOADER_PATH, "r");
-        if (test) {
-            fclose(test);
-            state->flashloader_path = strdup(DEFAULT_FLASHLOADER_PATH);
-        } else {
-            /* Fall back to installed location */
-            test = fopen(INSTALLED_FLASHLOADER_PATH, "r");
-            if (test) {
-                fclose(test);
-                state->flashloader_path = strdup(INSTALLED_FLASHLOADER_PATH);
-            } else {
-                /* Default to original path for error message */
-                state->flashloader_path = strdup(DEFAULT_FLASHLOADER_PATH);
-            }
+        if (!state->flashloader_path) {
+            fprintf(stderr, "Flash: Out of memory\n");
+            return -1;
         }
-    }
-
-    if (!state->flashloader_path) {
-        fprintf(stderr, "Flash: Out of memory\n");
-        return -1;
     }
 
     /* Allocate internal state, zeroed: if SRAM initialisation fails below,
@@ -71,7 +54,8 @@ int gpl_flash_init(gpl_flash_state_t *state, libusb_device_handle *handle,
     }
 
     /* Load flashloader ELF */
-    DBG("Flash: Loading %s...\n", state->flashloader_path);
+    DBG("Flash: Loading %s...\n",
+        state->flashloader_path ? state->flashloader_path : "the built-in flashloader");
     simple_flash_state_t *sstate = (simple_flash_state_t *)state->loader_state;
     r = simple_flash_init(handle, state->flashloader_path, sstate);
     if (r != 0) {

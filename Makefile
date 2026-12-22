@@ -13,7 +13,13 @@ SHAREDIR = $(PREFIX)/share/openlink-coldfire
 # Source files
 SRCDIR = src
 SOURCES = $(SRCDIR)/m68k-gdbserver.c $(SRCDIR)/openlink_protocol.c $(SRCDIR)/elf_loader.c $(SRCDIR)/flash_gpl.c $(SRCDIR)/file_loader.c $(SRCDIR)/crc32.c
-HEADERS = $(SRCDIR)/openlink_protocol.h $(SRCDIR)/elf_loader.h $(SRCDIR)/flash_gpl.h $(SRCDIR)/file_loader.h $(SRCDIR)/crc32.h
+HEADERS = $(SRCDIR)/openlink_protocol.h $(SRCDIR)/elf_loader.h $(SRCDIR)/flash_gpl.h $(SRCDIR)/file_loader.h $(SRCDIR)/crc32.h $(SRCDIR)/flashloader_binary.h
+
+# The flashloader runs on the target and needs the m68k-elf cross compiler.
+# Its image is also kept in $(SRCDIR)/flashloader_binary.h (committed) and built
+# into the server, so the server builds and programs flash without the toolchain.
+CROSS_CC ?= m68k-elf-gcc
+HAVE_CROSS_CC := $(shell command -v $(CROSS_CC) 2>/dev/null)
 
 # Target binary
 TARGET = m68k-gdbserver
@@ -28,9 +34,14 @@ TEST_HEADERS = $(SRCDIR)/file_loader.h $(SRCDIR)/crc32.h
 
 all: flashloader $(TARGET)
 
-# Build flashloader first
+# Build flashloader first (regenerates $(SRCDIR)/flashloader_binary.h), if the
+# cross compiler is installed
 flashloader:
+ifneq ($(HAVE_CROSS_CC),)
 	$(MAKE) -C flashloader
+else
+	@echo "$(CROSS_CC) not found: using the flashloader image in $(SRCDIR)/flashloader_binary.h"
+endif
 
 $(TARGET): $(SOURCES) $(HEADERS) flashloader
 	$(CC) $(CFLAGS) -o $@ $(SOURCES) $(LDFLAGS)
@@ -50,12 +61,15 @@ clean:
 install: $(TARGET) install-udev install-templates
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(TARGET) $(DESTDIR)$(BINDIR)/
-	install -d $(DESTDIR)$(SHAREDIR)/flashloader
-	install -m 644 flashloader/flashloader.elf $(DESTDIR)$(SHAREDIR)/flashloader/
+	@# The flashloader is built into the server; the ELF is installed only for use with -f
+	@if [ -f flashloader/flashloader.elf ]; then \
+		install -d $(DESTDIR)$(SHAREDIR)/flashloader; \
+		install -m 644 flashloader/flashloader.elf $(DESTDIR)$(SHAREDIR)/flashloader/; \
+		echo "  Flashloader ELF (for -f): $(DESTDIR)$(SHAREDIR)/flashloader/"; \
+	fi
 	@echo ""
 	@echo "Installation complete!"
 	@echo "  Binary: $(DESTDIR)$(BINDIR)/$(TARGET)"
-	@echo "  Flashloader: $(DESTDIR)$(SHAREDIR)/flashloader/"
 	@echo "  Templates: $(DESTDIR)$(SHAREDIR)/templates/"
 	@echo ""
 	@echo "You may need to reconnect your USB device for udev rules to take effect."
