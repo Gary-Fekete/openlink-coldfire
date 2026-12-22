@@ -313,7 +313,7 @@ int gpl_flash_verify(gpl_flash_state_t *state, uint32_t addr,
         for (uint32_t i = 0; i < chunk_size; i += 4) {
             uint32_t value = 0;
             for (int j = 0; j < 4 && (i + j) < chunk_size; j++) {
-                value |= data[offset + i + j] << (24 - j * 8);
+                value |= (uint32_t)data[offset + i + j] << (24 - j * 8);
             }
             cmd_07_19(state->usb_handle, FLASHLOADER_DATA_BUFFER + i, value);
         }

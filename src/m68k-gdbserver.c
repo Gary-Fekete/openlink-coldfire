@@ -197,8 +197,8 @@ static void init_register_cache(void) {
 
     uint8_t buffer[8];
     if (cmd_0717_read_memory(g_usb_dev, 0x00000000, 8, buffer, sizeof(buffer)) == 0) {
-        g_cached_sp = (buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3];
-        g_cached_pc = (buffer[4] << 24) | (buffer[5] << 16) | (buffer[6] << 8) | buffer[7];
+        g_cached_sp = ((uint32_t)buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3];
+        g_cached_pc = ((uint32_t)buffer[4] << 24) | (buffer[5] << 16) | (buffer[6] << 8) | buffer[7];
         printf("Register cache initialized: SP=0x%08X, PC=0x%08X\n", g_cached_sp, g_cached_pc);
         g_registers_initialized = 1;
     }
@@ -495,7 +495,7 @@ static int handle_write_memory(int sock, const char *data) {
             int hi = hex_to_nibble(hex_data[(i + j) * 2]);
             int lo = hex_to_nibble(hex_data[(i + j) * 2 + 1]);
             if (hi >= 0 && lo >= 0) {
-                value |= ((hi << 4) | lo) << (24 - j * 8);
+                value |= (uint32_t)((hi << 4) | lo) << (24 - j * 8);
             }
         }
 

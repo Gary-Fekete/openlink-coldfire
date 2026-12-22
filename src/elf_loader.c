@@ -90,7 +90,7 @@ static uint16_t be16_to_host(uint16_t val) {
 /* Convert 32-bit big-endian to host */
 static uint32_t be32_to_host(uint32_t val) {
     uint8_t *p = (uint8_t *)&val;
-    return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+    return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
 }
 
 int elf_load_file(const char *filename, elf_info_t *info) {
@@ -282,7 +282,7 @@ int elf_upload_to_target(libusb_device_handle *handle, const elf_info_t *info) {
 
         /* Build 32-bit big-endian value from data */
         if (offset + 4 <= info->data_size) {
-            value = (info->data[offset] << 24) |
+            value = ((uint32_t)info->data[offset] << 24) |
                     (info->data[offset + 1] << 16) |
                     (info->data[offset + 2] << 8) |
                     info->data[offset + 3];
@@ -290,7 +290,7 @@ int elf_upload_to_target(libusb_device_handle *handle, const elf_info_t *info) {
             /* Handle partial word at end */
             value = 0;
             for (uint32_t j = offset; j < info->data_size; j++) {
-                value |= info->data[j] << (24 - 8 * (j - offset));
+                value |= (uint32_t)info->data[j] << (24 - 8 * (j - offset));
             }
         }
 
@@ -309,7 +309,7 @@ int elf_upload_to_target(libusb_device_handle *handle, const elf_info_t *info) {
     /* Debug: Verify first 4 bytes of uploaded code */
     uint32_t verify_code;
     int verify_ret = cmd_071b_read_sram_longword(handle, info->load_addr, &verify_code);
-    uint32_t expected = (info->data[0] << 24) | (info->data[1] << 16) |
+    uint32_t expected = ((uint32_t)info->data[0] << 24) | (info->data[1] << 16) |
                         (info->data[2] << 8) | info->data[3];
 
     if (verify_ret != 0) {
@@ -590,7 +590,7 @@ int simple_flash_program(libusb_device_handle *handle, simple_flash_state_t *sta
 
         /* Build 32-bit big-endian value from data */
         if (offset + 4 <= length) {
-            value = (data[offset] << 24) |
+            value = ((uint32_t)data[offset] << 24) |
                     (data[offset + 1] << 16) |
                     (data[offset + 2] << 8) |
                     data[offset + 3];
@@ -599,8 +599,8 @@ int simple_flash_program(libusb_device_handle *handle, simple_flash_state_t *sta
             value = 0xFFFFFFFF;
             for (uint32_t j = offset; j < length; j++) {
                 uint8_t byte_val = data[j];
-                value &= ~(0xFF << (24 - 8 * (j - offset)));
-                value |= byte_val << (24 - 8 * (j - offset));
+                value &= ~((uint32_t)0xFF << (24 - 8 * (j - offset)));
+                value |= (uint32_t)byte_val << (24 - 8 * (j - offset));
             }
         }
 

@@ -491,7 +491,7 @@ int cmd_read_memory_long_addr(libusb_device_handle *handle, uint32_t addr, uint3
     }
 
     // Parse response: [99 66 or 88 a5] [len:2] ee [4-byte data] ...
-    *data = (g_cmd_buffer[5] << 24) | (g_cmd_buffer[6] << 16) |
+    *data = ((uint32_t)g_cmd_buffer[5] << 24) | (g_cmd_buffer[6] << 16) |
             (g_cmd_buffer[7] << 8) | g_cmd_buffer[8];
     return 0;
 }
@@ -833,7 +833,7 @@ int cmd_071b_read_sram_longword(libusb_device_handle *handle, uint32_t addr, uin
 
     // Extract 32-bit value using SRAM-specific offset pattern
     if (value) {
-        *value = (buffer[0] << 24) |   // Byte 0 at offset 0
+        *value = ((uint32_t)buffer[0] << 24) |   // Byte 0 at offset 0
                  (buffer[7] << 16) |   // Byte 1 at offset 7
                  (buffer[9] << 8) |    // Byte 2 at offset 9
                  buffer[11];           // Byte 3 at offset 11
@@ -2095,7 +2095,7 @@ int sram_validation_sequence(libusb_device_handle *handle) {
             return -1;
         }
 
-        uint32_t read_value = (verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
+        uint32_t read_value = ((uint32_t)verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
                               (verify_buffer[2] << 8) | verify_buffer[3];
     //         printf("  Read back: 0x%08X\n", read_value);
 
@@ -2141,7 +2141,7 @@ int sram_validation_sequence(libusb_device_handle *handle) {
             fprintf(stderr, "   **FAILED to verify 0x200000B8\n");
             return -1;
         }
-        uint32_t param_value = (verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
+        uint32_t param_value = ((uint32_t)verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
                                (verify_buffer[2] << 8) | verify_buffer[3];
     //         printf("  Parameter value: 0x%08X\n", param_value);
 
@@ -2166,7 +2166,7 @@ int sram_validation_sequence(libusb_device_handle *handle) {
             fprintf(stderr, "   **FAILED to verify test marker\n");
             return -1;
         }
-        uint32_t marker = (verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
+        uint32_t marker = ((uint32_t)verify_buffer[0] << 24) | (verify_buffer[1] << 16) |
                           (verify_buffer[2] << 8) | verify_buffer[3];
                  printf("  Test marker value: 0x%08X\n", marker);
 
@@ -2915,7 +2915,7 @@ int cmd_07_13(libusb_device_handle *handle, uint16_t reg, uint32_t *value) {
     // Parse response (big-endian 32-bit value after header and status byte)
     // Response format: [99 66] [length:2] [status:1] [data:4]
     if (actual_response_len >= 9 && response[0] == 0x99 && response[1] == 0x66 && response[4] == 0xee) {
-        *value = (response[5] << 24) | (response[6] << 16) | (response[7] << 8) | response[8];
+        *value = ((uint32_t)response[5] << 24) | (response[6] << 16) | (response[7] << 8) | response[8];
     //         if (g_openlink_verbose) printf("Register 0x%04X = 0x%08X\n", reg, *value);
         return 0;
     }
