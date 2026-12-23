@@ -12,18 +12,20 @@ virtual link and on the board: the board obtained a lease from dnsmasq over
 the cable and kept it renewed, and falls back to its fixed address when no
 server answers. A DNS resolver followed; it is tested against dnsmasq on a
 virtual link and on the board, which looked a name up at the name server it
-had been given by DHCP. An HTTP server came last; it is tested with curl and
+had been given by DHCP. An HTTP server followed; it is tested with curl and
 Python clients on a virtual link and on the board, which serves a status
-page.
+page. An MQTT client came last. It is tested against a scripted broker,
+and, over Linux's TCP and on the board, against a small test broker written
+for the purpose and against mosquitto.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`. Interface in `net.h`, sizes in `net_config.h` |
+| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`, `mqtt.c`. Interface in `net.h`, sizes in `net_config.h` |
 | `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
-| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`; `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
+| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
 ## Building and testing
 
@@ -32,6 +34,8 @@ page.
 | `make test` | Unit tests with address and undefined-behaviour sanitizers | gcc |
 | `make interop` | Runs the stack on a TAP device in a private network namespace and exercises it with `ping`, Python sockets and HTTP clients (curl, Python) | gcc, no root |
 | `make interop-dhcp` | The DHCP client and the DNS resolver against dnsmasq, the same way; about 80 s | gcc, dnsmasq, no root |
+| `make interop-mqtt` | The MQTT client against the test broker (and mosquitto, if installed), the same way; about a minute | gcc, no root |
+| `python3 tests/board_mqtt_test.py <address to listen on>` | Runs the test broker and checks what a board built with MQTT does | a board built with `MQTT_BROKER=...`, no root |
 | `python3 tests/board_test.py <address> [--idle]` | Ping, UDP and TCP echo, many clients, the error-reply limit and the web server against a real board | a board on the network, no root |
 | `make firmware` | Builds `build/firmware.elf` and `.s19` | `m68k-elf-gcc` |
 | `make flash` | Programs the board | OpenLink ColdFire's `m68k-gdbserver` |
@@ -55,6 +59,8 @@ page.
   server, follows aliases, and remembers answers; see "DNS" below.
 - **HTTP server:** GET, HEAD and POST, one request per connection, pages
   of any length; see "HTTP server" below.
+- **MQTT client:** version 3.1.1, QoS 0 and 1, stays connected by itself;
+  see "MQTT client" below. `NET_WITH_MQTT=0` leaves it out.
 - **Not there yet:** IPv6, TLS.
 
 All state is in one `struct net`; there is no dynamic memory. Headers are
@@ -179,8 +185,50 @@ http_start(&net, 80, handler);
 - **Not implemented:** keeping a connection for several requests, chunked
   bodies, compression, ranges, conditional requests, and TLS.
 
-Two changes in the TCP layer came with it, because an HTTP server is the
-side that closes first:
+## MQTT client
+
+```c
+static void on_event(struct net *n, int connected) {
+    if (connected) mqtt_subscribe(n, "device/led", 1);
+}
+static void on_message(struct net *n, const char *topic, const uint8_t *payload, uint16_t len) { ... }
+
+static const struct mqtt_config config = {
+    .host = "192.168.1.10", .client_id = "device", .keepalive_s = 30,
+};
+mqtt_start(&net, &config, on_event, on_message);
+...
+mqtt_publish(&net, "device/temperature", "21.5", 4, 0, 0);
+```
+
+- **It stays connected by itself.** When the broker cannot be reached or the
+  connection is lost, it tries again after 1, 2, 4 ... seconds, at most a
+  minute. The broker may be given by name; the name is looked up at every
+  attempt. Subscriptions do not survive a reconnection (every connection
+  starts clean): make them in the callback, as above.
+- **Publishing:** QoS 0 (sent once; up to about 1400 bytes) or QoS 1
+  (confirmed by the broker; a copy is kept until then and sent again after a
+  reconnection; it must fit in `NET_MQTT_TX_MAX`, 256 bytes, and only one
+  can be unconfirmed at a time). `mqtt_publish()` returns -1 if it cannot
+  take the message now.
+- **Receiving:** messages on subscribed topics come through the callback,
+  QoS 0 or 1. Messages longer than `NET_MQTT_RX_MAX` (256 bytes, topic
+  included) are skipped and counted.
+- **Log-in:** client id, optional user name and password, optional last
+  will. A refused log-in is tried again like any other failure; the
+  broker's reason is in `net.mqtt.refusal`.
+- **Keep-alive:** a ping when nothing was sent for half the keep-alive time;
+  a ping unanswered for 10 seconds ends the connection.
+- **A packet goes out in one TCP segment** (`tcp_queue()` and `tcp_flush()`
+  were added to the TCP interface for that).
+- **What the broker sends is not trusted:** every length is checked, and
+  anything a broker may not send ends the connection, which is then set up
+  afresh.
+- **Not implemented:** QoS 2, persistent sessions, several unconfirmed QoS 1
+  messages, MQTT 5, TLS.
+
+Two changes in the TCP layer came with the HTTP server, because an HTTP
+server is the side that closes first:
 
 - **A closed connection is reported at once.** `TCP_EV_CLOSED` now comes when
   both sides have closed, not two seconds later when the socket's lingering
@@ -207,6 +255,9 @@ On the PC:
 | `make interop`, HTTP with Python clients | 300 requests in a row; 12 clients at once fetching 100 kB each, all intact; a request followed by a half-close answered; an unfinished request answered with 408 after 5.0 s; a TLS handshake on the port answered with an error |
 | `make interop`, HTTP with a password | curl: 401 without, 200 with, 401 for a wrong one, 429 for the right one straight after a wrong one and 200 a second later; a browser-style challenge and log-in works; of 20 wrong guesses in 0.01 s one was looked at |
 | `make interop`, a client on another network | Ping answered (so the route works); the web connection reset |
+| `make test`, MQTT against a scripted broker (`test_mqtt`) | 0 failures; the log-in checked byte for byte; QoS 0 and 1 both ways; keep-alive; reconnection with growing pauses; 23 kinds of packet a broker may not send, each ending the connection; 150,000 damaged or random streams from the broker with no fault |
+| `make interop-mqtt`, over Linux's TCP against the test broker `tests/mqtt_broker.py` | Connects when the broker appears; logs in as configured; subscribes; publishes each second; 300 messages in a burst answered in order; a message too long skipped; back 1.0 s after the connection was cut and 3.0 s after the broker returned; last will published; wrong password refused and retried, right one accepted; broker found by name through dnsmasq |
+| `make interop-mqtt`, against mosquitto 2.1.2 | Status messages arrive; the retained announcement is there; commands sent with QoS 0 and 1 are answered, also with QoS 1; mosquitto publishes the last will when the client dies |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
 | `make interop-dhcp`, DHCP against dnsmasq 2.93 | Address, mask, router, name server and lease taken as given; fallback address in use before the server started and gone afterwards; ping, UDP and TCP on the leased address; lease renewed after 60 s; no refusals in the server's log |
 | TCP echo between two stacks over a line with up to 30% loss, duplicates and reordering | 50 kB intact in every one of 26 runs |
@@ -230,9 +281,16 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | Name look-up on the board (dnsmasq as DHCP and name server on the cable; with the demonstration look-up the firmware had at the time, since removed) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
 | Web server on the board (`board_test.py`) | Status page (984 bytes) and HEAD correct; JSON status parses; LED switched on and off by POST; 15 refusals as they should be, among them a foreign `Host` and a cross-site POST (which left the LED alone); 200 requests in a row in 0.4 s; 12 clients at once all served (3 sockets) in 2.5 s; unfinished request answered with 408 after 5.0 s; still serving afterwards |
 | Web password on the board (`board_test.py --password ...`) | 401 without it, also for a POST (LED untouched); 200 with it; 401 for a wrong one; 429 for the right one straight after; 200 a second later; all other web checks pass with it |
+| MQTT on the board (built with `MQTT_BROKER=192.168.50.1`), `board_mqtt_test.py` with the test broker on the PC | Connected 3 s after the broker started; log-in, subscription, retained announcement and status as they should be; status every 10.0 s; LED switched four times by QoS 1 messages, each confirmed, the status and the web server agreeing; other payloads ignored; still answering after 101 commands in a burst; back 1.0 s after the connection was cut and 2.0 s after the broker returned |
+| MQTT on the board, against mosquitto 2.1.2 on the PC | Status through mosquitto; retained announcement `1`; LED switched four times with `mosquitto_pub`, status and web server agreeing; the whole of `board_test.py` passes while MQTT is connected; nothing objected to in mosquitto's log |
+| MQTT on the board with the PC's firewall closed | Four connection attempts in 40 s with no answer; the client kept retrying with growing pauses and the rest of the firmware ran normally |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
-Not tested: on the board, a client from another subnet (that rule is tested
+Not tested: MQTT with a password against mosquitto (the password test ran
+against the test broker), a broker on another network or on the internet,
+and on the board the keep-alive ping (its status messages keep the
+connection busy) and the last will (that needs the board to vanish); on the
+board, a client from another subnet (that rule is tested
 on the PC build; the board's only neighbour is on its subnet); on the
 board, a response longer than one segment (its largest
 page is 984 bytes; long responses are tested on the PC build), and the page
@@ -265,6 +323,7 @@ is to remove the known ways in, and to test each defence.
 | Other devices on the network using the web server | User name and password on every request | Yes, also on the board |
 | Guessing the password | Each wrong guess makes the address wait, doubling up to about a minute; many addresses gain nothing | Yes; the first step also on the board |
 | Reaching the web server from the internet through a forwarded port | Connections from outside the device's subnet are reset | PC build only |
+| A broker (or someone posing as one) sending malformed MQTT | Every length checked; what a broker may not send ends the connection | 150,000 damaged streams under sanitizers |
 | Fragment, option and same-source-as-destination tricks | Fragments are dropped, options ignored, packets from our own or a broadcast address dropped | Yes |
 
 What it does not protect against:
@@ -290,6 +349,12 @@ What it does not protect against:
   trusted network, put it behind something that does the encryption.
 - **A web server built without a password** is open to every device on
   its subnet.
+- **MQTT is as trustworthy as the broker and the network.** Nothing is
+  encrypted: the MQTT password and every message can be read on the way,
+  and the broker is whoever answers at the configured address. Anybody who
+  may publish on the board's LED topic at the broker switches the LED; who
+  that is, is the broker's business (its accounts and access rules), not
+  something the board can check.
 - **A neighbour faking its address.** "Local clients only" looks at the
   address a connection comes from. That cannot be faked from the internet
   (the answers would not come back), but it is no defence against a machine
@@ -327,7 +392,15 @@ independent review.
   no connections; the DNS resolver is in the stack for applications to use.
   (An earlier version looked a name up after each DHCP lease, as a
   demonstration; that was taken out.)
-- **Services:** ping, UDP echo on port 7, TCP echo on port 7, and a web
+- **MQTT only if asked for at build time:** `make firmware
+  MQTT_BROKER=<address or name>` (optionally `MQTT_ID=`, `MQTT_USER=`,
+  `MQTT_PASSWORD=`; in `local.mk` if it is to stay). The firmware then
+  connects to that broker and nowhere else, publishes the status as JSON on
+  `m52233demo/status` every ten seconds and when the LED changes, keeps
+  `m52233demo/online` at `1` (the broker sets it to `0` if the board
+  vanishes), and switches LED 3 on a `1` or `0` received on
+  `m52233demo/led`. Without `MQTT_BROKER` the firmware contains no MQTT
+  code and no code that opens connections.- **Services:** ping, UDP echo on port 7, TCP echo on port 7, and a web
   server on port 80: a status page at `/` that refreshes itself, the same
   figures as JSON at `/api/status`, and `POST /api/led` with `on=0` or
   `on=1` to switch LED 3. It serves only clients on the board's subnet.
@@ -340,7 +413,8 @@ independent review.
   on every frame received or sent, 3 is switched from the web page.
 - **Polled, no interrupts.** Time comes from PIT0 read as a free-running
   counter.
-- **Size:** 27.0 kB of flash, 23.7 kB of the 32 kB RAM (three TCP
+- **Size:** 27.1 kB of flash, 23.7 kB of the 32 kB RAM (with MQTT built
+  in: 33.8 kB and 24.8 kB) (three TCP
   connections, three HTTP requests at once), plus 2 kB reserved for the
   stack. The build writes each function's stack frame size to
   `build/*.su`; the deepest path, a web request answered from inside the

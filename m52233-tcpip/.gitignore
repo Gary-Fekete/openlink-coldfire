@@ -1,4 +1,5 @@
 build/
+__pycache__/
 # the web server password for one's own board (see the Makefile)
 local.mk
 # the repository above ignores test_* except test_*.c

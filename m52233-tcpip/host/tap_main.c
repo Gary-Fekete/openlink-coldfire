@@ -12,7 +12,11 @@
  * the other, once there is an address, and prints the results. DNS_SERVER
  * sets the name server (otherwise the one from DHCP is used). GATEWAY sets
  * the router for a fixed address. HTTP_USER and HTTP_PASSWORD protect the
- * web server with a password.
+ * web server with a password. MQTT_BROKER (a name or an address) starts
+ * the MQTT client, with MQTT_ID as its client id (default "tapdev") and
+ * MQTT_USER, MQTT_PASSWORD to log in: it publishes ID/status once a second,
+ * and what it receives on ID/cmd/echo it publishes on ID/echo (ID/cmd/echo1:
+ * the same with QoS 1).
  *
  * Services: UDP echo on port 7, TCP echo on port 7, HTTP on port 80
  * (pages "/", "/big", "/api/status", "/api/add?a=1&b=2" and POST "/api/echo").
@@ -130,6 +134,63 @@ static void http_handler(struct net *n, struct http_conn *c, const struct http_r
         }
     }
     /* anything else: the server answers 404 */
+}
+
+/* ---- MQTT demonstration ---- */
+
+static char g_mqtt_id[40], g_topic_status[60], g_topic_online[60], g_topic_cmd[60], g_topic_echo[60];
+static char g_topic_cmd_echo[60], g_topic_cmd_echo1[60];
+static uint32_t g_status_ms;
+
+static void mqtt_event(struct net *n, int connected) {
+    printf("mqtt: %s\n", connected ? "connected" : "disconnected");
+    fflush(stdout);
+    if (connected) {
+        mqtt_publish(n, g_topic_online, "1", 1, 1, 1);
+        mqtt_subscribe(n, g_topic_cmd, 1);
+    }
+}
+
+static void mqtt_message(struct net *n, const char *topic, const uint8_t *payload, uint16_t len) {
+    if (strcmp(topic, g_topic_cmd_echo) == 0) {
+        mqtt_publish(n, g_topic_echo, payload, len, 0, 0);
+    } else if (strcmp(topic, g_topic_cmd_echo1) == 0) {
+        mqtt_publish(n, g_topic_echo, payload, len, 1, 0);
+    }
+}
+
+static void mqtt_setup(struct net *n) {
+    static struct mqtt_config cfg;
+    snprintf(g_mqtt_id, sizeof(g_mqtt_id), "%s", getenv("MQTT_ID") ? getenv("MQTT_ID") : "tapdev");
+    snprintf(g_topic_status, sizeof(g_topic_status), "%s/status", g_mqtt_id);
+    snprintf(g_topic_online, sizeof(g_topic_online), "%s/online", g_mqtt_id);
+    snprintf(g_topic_cmd, sizeof(g_topic_cmd), "%s/cmd/#", g_mqtt_id);
+    snprintf(g_topic_echo, sizeof(g_topic_echo), "%s/echo", g_mqtt_id);
+    snprintf(g_topic_cmd_echo, sizeof(g_topic_cmd_echo), "%s/cmd/echo", g_mqtt_id);
+    snprintf(g_topic_cmd_echo1, sizeof(g_topic_cmd_echo1), "%s/cmd/echo1", g_mqtt_id);
+    cfg.host = getenv("MQTT_BROKER");
+    cfg.client_id = g_mqtt_id;
+    cfg.user = getenv("MQTT_USER");
+    cfg.password = getenv("MQTT_PASSWORD");
+    cfg.keepalive_s = 10;
+    cfg.will_topic = g_topic_online;
+    cfg.will_message = "0";
+    cfg.will_retain = 1;
+    if (mqtt_start(n, &cfg, mqtt_event, mqtt_message) != 0) {
+        fprintf(stderr, "mqtt: configuration not usable\n");
+        exit(1);
+    }
+}
+
+/* Once a second while connected */
+static void mqtt_tick(struct net *n, uint32_t now) {
+    if (mqtt_connected(n) && now - g_status_ms >= 1000) {
+        char text[80];
+        int len = snprintf(text, sizeof(text), "uptime %u ms, received %u", (unsigned)(now - g_start_ms),
+                           (unsigned)n->mqtt.received);
+        g_status_ms = now;
+        mqtt_publish(n, g_topic_status, text, (uint16_t)len, 0, 0);
+    }
 }
 
 static ip4_t parse_ip(const char *text) {
@@ -275,6 +336,9 @@ int main(int argc, char **argv) {
     if (!use_dhcp) {
         resolve_start(&net);
     }
+    if (getenv("MQTT_BROKER")) {
+        mqtt_setup(&net);
+    }
 
     for (;;) {
         struct pollfd pfd = {g_fd, POLLIN, 0};
@@ -291,6 +355,7 @@ int main(int argc, char **argv) {
         }
         uint32_t t = now_ms();
         net_poll(&net, t);
+        mqtt_tick(&net, t);
         if (seconds > 0 && t - start >= (uint32_t)seconds * 1000u) {
             break;
         }
@@ -306,6 +371,12 @@ int main(int argc, char **argv) {
     printf("http: %u forbidden, %u from outside the subnet, %u asked for a password, %u wrong passwords, "
            "%u held off\n", (unsigned)net.http.forbidden, (unsigned)net.http.not_local,
            (unsigned)net.http.unauthorized, (unsigned)net.http.wrong_password, (unsigned)net.http.held_off);
+    if (net.mqtt.connects || net.mqtt.refused) {
+        printf("mqtt: connected %u times, lost %u, refused %u, published %u, received %u, skipped %u, "
+               "protocol errors %u\n", (unsigned)net.mqtt.connects, (unsigned)net.mqtt.disconnects,
+               (unsigned)net.mqtt.refused, (unsigned)net.mqtt.published, (unsigned)net.mqtt.received,
+               (unsigned)net.mqtt.skipped, (unsigned)net.mqtt.protocol_errors);
+    }
     if (net.dns.sent) {
         printf("dns: %u queries sent, %u answered, %u failed, %u timed out, %u ignored, %u from the cache\n",
                (unsigned)net.dns.sent, (unsigned)net.dns.answered, (unsigned)net.dns.failed,

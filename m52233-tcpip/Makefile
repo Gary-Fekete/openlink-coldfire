@@ -4,6 +4,7 @@
 #   make interop  run the stack against Linux's own networking on a TAP device,
 #                 in a private network namespace (no root needed)
 #   make interop-dhcp  the DHCP client against dnsmasq, the same way
+#   make interop-mqtt  the MQTT client against a broker, the same way
 #   make firmware build the firmware for the board (needs m68k-elf-gcc)
 #   make flash    program it with OpenLink ColdFire's m68k-gdbserver
 
@@ -12,12 +13,12 @@ HOST_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -g -O1 -Istack
 SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=undefined
 
 STACK_SRC = stack/net_core.c stack/arp.c stack/ipv4.c stack/udp.c stack/tcp.c stack/dhcp.c \
-            stack/dns.c stack/http.c
+            stack/dns.c stack/http.c stack/mqtt.c
 STACK_HDR = stack/net.h stack/net_config.h
 
 BUILD = build
 
-.PHONY: all test interop interop-dhcp firmware flash clean
+.PHONY: all test interop interop-dhcp interop-mqtt firmware flash clean
 
 # ---- Firmware for the M52233DEMO ----
 CROSS = m68k-elf-
@@ -53,16 +54,42 @@ else
 FW_PASSWORD_NOTE = web server: NO PASSWORD (build with WEB_PASSWORD=... to set one)
 endif
 
+# MQTT is left out of the firmware unless a broker is named:
+#   make firmware MQTT_BROKER=192.168.1.10   (an address or a name; in local.mk
+#   if it is to stay). Optional: MQTT_ID=... (client id and topic prefix,
+#   default m52233demo), MQTT_USER=... MQTT_PASSWORD=...
+ifneq ($(strip $(MQTT_BROKER)),)
+ifneq ($(shell printf '%s' '$(MQTT_BROKER)$(MQTT_ID)$(MQTT_USER)$(MQTT_PASSWORD)' | tr -d 'A-Za-z0-9_.-'),)
+$(error MQTT_BROKER, MQTT_ID, MQTT_USER and MQTT_PASSWORD may contain only letters, digits and - _ .)
+endif
+FW_CFLAGS += -DMQTT_BROKER='"$(MQTT_BROKER)"'
+ifneq ($(strip $(MQTT_ID)),)
+FW_CFLAGS += -DMQTT_ID='"$(MQTT_ID)"'
+endif
+ifneq ($(strip $(MQTT_PASSWORD)),)
+FW_CFLAGS += -DMQTT_USER='"$(MQTT_USER)"' -DMQTT_PASSWORD='"$(MQTT_PASSWORD)"'
+endif
+FW_MQTT_NOTE = MQTT: connects to the broker at $(MQTT_BROKER)
+else
+FW_CFLAGS += -DNET_WITH_MQTT=0
+FW_MQTT_NOTE = MQTT: not built in (the firmware opens no connections)
+endif
+
 all: test
 
 test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp $(BUILD)/test_dns \
-      $(BUILD)/test_http
+      $(BUILD)/test_http $(BUILD)/test_mqtt
 	./$(BUILD)/test_net
 	./$(BUILD)/test_tcp
 	./$(BUILD)/test_tcp_idle
 	./$(BUILD)/test_dhcp
 	./$(BUILD)/test_dns
 	./$(BUILD)/test_http
+	./$(BUILD)/test_mqtt
+
+$(BUILD)/test_mqtt: tests/test_mqtt.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/test_mqtt.c $(STACK_SRC)
 
 # Two request slots, fewer than there are sockets, so that the test can
 # fill them and see a further client turned away
@@ -94,6 +121,10 @@ $(BUILD)/test_net: tests/test_net.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
 interop: $(BUILD)/tap_stack
 	unshare -Urn tests/interop.sh
 
+# The MQTT client against a test broker (and mosquitto, if installed); about a minute
+interop-mqtt: $(BUILD)/tap_stack
+	unshare -Urn python3 -I -B tests/interop_mqtt.py
+
 # The DHCP client against dnsmasq; takes about 80 seconds
 interop-dhcp: $(BUILD)/tap_stack
 	unshare -Urn tests/interop_dhcp.sh
@@ -104,16 +135,21 @@ $(BUILD)/tap_stack: host/tap_main.c $(STACK_SRC) $(STACK_HDR)
 
 firmware: $(BUILD)/firmware.elf
 
-$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld $(wildcard local.mk)
+# FORCE: the password and broker come from the command line, which make
+# cannot see changing, so the firmware is built afresh every time
+$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld $(wildcard local.mk) FORCE
 	@mkdir -p $(BUILD)
 	@$(FW_CC) $(FW_CFLAGS) -fno-builtin -fno-tree-loop-distribute-patterns \
 		$(FW_LDFLAGS) -o $@ port/m52233/startup.S $(FW_SRC)
 	@echo "$(FW_PASSWORD_NOTE)"
+	@echo "$(FW_MQTT_NOTE)"
 	$(CROSS)objcopy -O srec $@ $(BUILD)/firmware.s19
 	$(CROSS)size $@
 
 flash: $(BUILD)/firmware.elf
 	$(GDBSERVER) --program $(BUILD)/firmware.elf -v
+
+FORCE:
 
 clean:
 	rm -rf $(BUILD)

@@ -130,6 +130,9 @@ void net_poll(struct net *n, uint32_t now_ms) {
     dhcp_poll(n);
     dns_poll(n);
     http_poll(n);
+#if NET_WITH_MQTT
+    mqtt_poll(n);
+#endif
 }
 
 /* ------------------------------------------------------------------ */

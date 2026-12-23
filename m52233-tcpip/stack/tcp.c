@@ -1022,7 +1022,8 @@ struct tcp_sock *tcp_connect(struct net *n, ip4_t dst, uint16_t dport,
     return s;
 }
 
-uint16_t tcp_send(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16_t len) {
+uint16_t tcp_queue(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16_t len) {
+    (void)n;
     if (!s || (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) ||
         (s->flags & TF_FIN_QUEUED)) {
         return 0;
@@ -1035,9 +1036,22 @@ uint16_t tcp_send(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16
     if (len) {
         memcpy(s->txbuf + s->tx_len, data, len);
         s->tx_len = (uint16_t)(s->tx_len + len);
+    }
+    return len;
+}
+
+uint16_t tcp_send(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16_t len) {
+    len = tcp_queue(n, s, data, len);
+    if (len) {
         tcp_output(n, s);
     }
     return len;
+}
+
+void tcp_flush(struct net *n, struct tcp_sock *s) {
+    if (s && (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) && s->tx_len) {
+        tcp_output(n, s);
+    }
 }
 
 uint16_t tcp_recv(struct net *n, struct tcp_sock *s, uint8_t *buf, uint16_t max) {

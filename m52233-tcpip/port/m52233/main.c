@@ -16,6 +16,13 @@
  * The firmware sends nothing of its own accord beyond what an address
  * needs (DHCP, ARP): it looks no names up and opens no connections.
  *
+ * Unless it is built with an MQTT broker (make firmware MQTT_BROKER=...,
+ * see the Makefile). Then it connects to that broker and nowhere else,
+ * publishes the status as JSON on MQTT_ID/status every ten seconds and at
+ * once when the LED changes, keeps MQTT_ID/online at "1" (the broker sets
+ * it to "0" if the board vanishes), and switches LED 3 on a "1" or "0"
+ * received on MQTT_ID/led. Nothing is encrypted.
+ *
  * LEDs: 0 blinks once a second while the main loop runs, 1 shows the
  * Ethernet link, 2 toggles on every frame received or transmitted, 3 is
  * switched from the web page.
@@ -89,11 +96,11 @@ static void put_field(struct http_text *t, const char *name, uint32_t value, int
     http_put(t, last ? "\n}\n" : ",\n");
 }
 
-/* The figures of the status page, as JSON */
-static void reply_status(struct net *n, struct http_conn *c) {
+/* The figures of the status page, as JSON, into buf. Returns the text. */
+static struct http_text build_status(struct net *n, char *buf, uint16_t size) {
     struct http_text t;
 
-    http_text_begin(&t, http_scratch(c), NET_HTTP_SCRATCH);
+    http_text_begin(&t, buf, size);
     http_put(&t, "{\n\"address\": \"");
     http_put_ip(&t, n->ip);
     http_put(&t, "\",\n\"address_from\": \"");
@@ -101,6 +108,12 @@ static void reply_status(struct net *n, struct http_conn *c) {
     http_put(&t, "\",\n\"link\": \"");
     http_put(&t, g_fec.speed100 ? "100 Mbit/s " : "10 Mbit/s ");
     http_put(&t, g_fec.full_duplex ? "full duplex" : "half duplex");
+    http_put(&t, "\",\n\"mqtt\": \"");
+#ifdef MQTT_BROKER
+    http_put(&t, mqtt_connected(n) ? "connected to " MQTT_BROKER : "not connected to " MQTT_BROKER);
+#else
+    http_put(&t, "not built in");
+#endif
     http_put(&t, "\",\n");
     put_field(&t, "uptime_s", n->now_ms / 1000u, 0);
     put_field(&t, "frames_received", g_fec.rx_frames, 0);
@@ -108,8 +121,84 @@ static void reply_status(struct net *n, struct http_conn *c) {
     put_field(&t, "pings_answered", n->stats.icmp_echo_rx, 0);
     put_field(&t, "http_requests", n->http.requests, 0);
     put_field(&t, "led3", g_user_led, 1);
+    return t;
+}
+
+static void reply_status(struct net *n, struct http_conn *c) {
+    struct http_text t = build_status(n, http_scratch(c), NET_HTTP_SCRATCH);
     http_reply(n, c, t.truncated ? 500 : 200, "application/json", t.buf, t.len);
 }
+
+/* ------------------------------------------------------------------ */
+/* MQTT (only if built with a broker)                                  */
+/* ------------------------------------------------------------------ */
+
+#ifdef MQTT_BROKER
+#ifndef MQTT_ID
+#define MQTT_ID             "m52233demo"
+#endif
+#define MQTT_STATUS_MS      10000u
+
+static uint32_t g_mqtt_status_ms;
+static uint8_t g_mqtt_status_due;
+
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static void mqtt_publish_status(struct net *n) {
+    static char text[400];
+    struct http_text t = build_status(n, text, sizeof(text));
+
+    if (!t.truncated && mqtt_publish(n, MQTT_ID "/status", t.buf, t.len, 0, 0) == 0) {
+        g_mqtt_status_ms = n->now_ms;
+        g_mqtt_status_due = 0;
+    }
+}
+
+static void on_mqtt(struct net *n, int connected) {
+    if (connected) {
+        mqtt_publish(n, MQTT_ID "/online", "1", 1, 1, 1);
+        mqtt_subscribe(n, MQTT_ID "/led", 1);
+        g_mqtt_status_due = 1;
+    }
+}
+
+static void on_mqtt_message(struct net *n, const char *topic, const uint8_t *payload, uint16_t len) {
+    (void)n;
+    if (same(topic, MQTT_ID "/led") && len == 1 && (payload[0] == '0' || payload[0] == '1')) {
+        g_user_led = (uint8_t)(payload[0] == '1');
+        board_led(USER_LED, g_user_led);
+        g_mqtt_status_due = 1;          /* say so at once (from the main loop) */
+    }
+}
+
+static void mqtt_setup(struct net *n) {
+    static const struct mqtt_config config = {
+        .host = MQTT_BROKER,
+        .client_id = MQTT_ID,
+#ifdef MQTT_PASSWORD
+        .user = MQTT_USER,
+        .password = MQTT_PASSWORD,
+#endif
+        .keepalive_s = 30,
+        .will_topic = MQTT_ID "/online",
+        .will_message = "0",
+        .will_retain = 1,
+    };
+    mqtt_start(n, &config, on_mqtt, on_mqtt_message);
+}
+
+static void mqtt_tick(struct net *n) {
+    if (mqtt_connected(n) && (g_mqtt_status_due || n->now_ms - g_mqtt_status_ms >= MQTT_STATUS_MS)) {
+        mqtt_publish_status(n);
+    }
+}
+#endif /* MQTT_BROKER */
 
 static void web_handler(struct net *n, struct http_conn *c, const struct http_request *req) {
     char value[4];
@@ -218,6 +307,9 @@ int main(void) {
 #ifdef WEB_PASSWORD
     http_set_password(&g_net, WEB_USER, WEB_PASSWORD);
 #endif
+#ifdef MQTT_BROKER
+    mqtt_setup(&g_net);
+#endif
 
     fec_init(&MAC);
 
@@ -238,6 +330,10 @@ int main(void) {
             }
         }
         link_was = g_fec.link;
+
+#ifdef MQTT_BROKER
+        mqtt_tick(&g_net);
+#endif
 
         /* Nobody answered in time: use the fixed address, keep asking */
         if (g_main.fallback_armed && (int32_t)(now - g_main.fallback_at_ms) >= 0) {

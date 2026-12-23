@@ -61,6 +61,30 @@
 #define NET_DNS_TTL_MAX_S   3600u
 #endif
 
+/* Set to 0 to leave the MQTT client out altogether (code and memory) */
+#ifndef NET_WITH_MQTT
+#define NET_WITH_MQTT       1
+#endif
+
+/* MQTT client: the largest packet taken from the broker (larger ones are
+ * skipped), and the largest packet that can be published with delivery
+ * confirmed (QoS 1), of which a copy is kept until the broker has it */
+#ifndef NET_MQTT_RX_MAX
+#define NET_MQTT_RX_MAX     256
+#endif
+#ifndef NET_MQTT_TX_MAX
+#define NET_MQTT_TX_MAX     256
+#endif
+/* How long the broker may take to answer (the log-in, a ping), and the
+ * longest pause between attempts to reach it; the pause starts at one
+ * second and doubles */
+#ifndef NET_MQTT_TIMEOUT_MS
+#define NET_MQTT_TIMEOUT_MS         10000u
+#endif
+#ifndef NET_MQTT_RETRY_MAX_MS
+#define NET_MQTT_RETRY_MAX_MS       60000u
+#endif
+
 /* HTTP server: the longest request including its headers and body, and
  * the room a handler has for a page it makes up on the spot. (The number
  * of requests at once, NET_HTTP_CONNS, is set further down.) */

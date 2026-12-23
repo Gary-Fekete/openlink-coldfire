@@ -361,6 +361,66 @@ struct http_text {
     uint8_t truncated;
 };
 
+/* ------------------------------------------------------------------ */
+/* MQTT client state                                                   */
+/* ------------------------------------------------------------------ */
+
+/* How to reach and log in to the broker. The strings are not copied and
+ * must stay valid while the client runs. */
+struct mqtt_config {
+    const char *host;           /* the broker: a name, or an address written out */
+    uint16_t port;              /* 0 = 1883 */
+    const char *client_id;      /* how the broker knows this device; must be unique on it */
+    const char *user;           /* NULL = none */
+    const char *password;       /* NULL = none; sent unencrypted */
+    uint16_t keepalive_s;       /* a ping is sent when idle for half this long; 0 = never */
+    const char *will_topic;     /* NULL = none: a message the broker publishes for */
+    const char *will_message;   /*   us if the connection is lost without a goodbye */
+    uint8_t will_retain;
+};
+
+/* The connection to the broker has come up (connected = 1) or gone down.
+ * When it comes up, subscribe to what is wanted: subscriptions do not
+ * survive a reconnection. */
+typedef void (*mqtt_event_fn)(struct net *n, int connected);
+
+/* A message has arrived on a subscribed topic. topic is zero-terminated;
+ * both pointers are valid only during the call. Publishing from inside the
+ * callback is allowed. */
+typedef void (*mqtt_message_fn)(struct net *n, const char *topic, const uint8_t *payload,
+                                uint16_t len);
+
+#if NET_WITH_MQTT
+struct mqtt_client {
+    uint8_t state;              /* 0 = off */
+    uint8_t retries;            /* failed attempts in a row */
+    uint8_t ping_waiting;       /* a ping is unanswered */
+    uint8_t refusal;            /* the broker's last reason for refusing the log-in, or 0 */
+    struct mqtt_config cfg;
+    mqtt_event_fn on_event;
+    mqtt_message_fn on_message;
+    struct tcp_sock *sock;
+    uint32_t timer_ms;          /* when to give up waiting, or when to try again */
+    uint32_t sent_ms;           /* when something was last sent */
+    uint32_t ping_ms;           /* when the unanswered ping was sent */
+    uint16_t next_id;           /* packet identifiers */
+    /* The packet being received */
+    uint8_t rx_stage;
+    uint8_t rx_type;            /* its first byte: type and flags */
+    uint8_t rx_len_bytes;
+    uint32_t rx_total;          /* its length after the fixed header */
+    uint32_t rx_have;
+    uint8_t rx[NET_MQTT_RX_MAX];
+    /* A QoS 1 message the broker has not confirmed yet */
+    uint16_t inflight_id;
+    uint16_t inflight_len;      /* 0 = none */
+    uint8_t inflight[NET_MQTT_TX_MAX];
+    /* Counters */
+    uint32_t connects, disconnects, published, received, skipped, protocol_errors, refused,
+             subscribe_failed;
+};
+#endif
+
 struct net {
     /* Configuration */
     mac_t mac;
@@ -390,6 +450,9 @@ struct net {
     struct dhcp_client dhcp;
     struct dns_resolver dns;
     struct http_server http;
+#if NET_WITH_MQTT
+    struct mqtt_client mqtt;
+#endif
 
     struct tcp_listener tcp_listen[NET_TCP_LISTENERS];
     struct tcp_sock tcp[NET_TCP_SOCKETS];
@@ -661,6 +724,58 @@ void http_put_uint(struct http_text *t, uint32_t value);
 void http_put_ip(struct http_text *t, ip4_t addr);
 
 /* ------------------------------------------------------------------ */
+/* MQTT client                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Connect to an MQTT broker (protocol version 3.1.1) and stay connected:
+ * when the connection fails or is lost, it is tried again after one second,
+ * then two, four ... up to a minute. The broker's name is looked up with
+ * the DNS resolver at every attempt. The client uses one TCP connection.
+ *
+ * Nothing is encrypted: the password and the messages cross the network
+ * readable, and the broker is whoever answers at that address.
+ *
+ * @return 0 if started, -1 if it runs already or the configuration is not
+ *         usable (no host, no client id, strings too long)
+ */
+int mqtt_start(struct net *n, const struct mqtt_config *cfg, mqtt_event_fn on_event,
+               mqtt_message_fn on_message);
+
+/* Say goodbye to the broker, if connected, and stop */
+void mqtt_stop(struct net *n);
+
+/* 1 while logged in to the broker */
+int mqtt_connected(const struct net *n);
+
+/*
+ * Publish a message.
+ *
+ * @param qos     0: sent once, may be lost if the connection drops.
+ *                1: the broker confirms it; until then a copy is kept (and
+ *                sent again after a reconnection), and no further QoS 1
+ *                message can be published. It has to fit, topic and all,
+ *                in NET_MQTT_TX_MAX bytes.
+ * @param retain  1: the broker keeps it for those who subscribe later
+ * @return 0 if it is on its way, -1 if not: not connected, the topic is
+ *         empty or contains a wildcard, the message is too long, a QoS 1
+ *         message is still unconfirmed, or the send buffer is full
+ */
+int mqtt_publish(struct net *n, const char *topic, const void *payload, uint16_t len,
+                 int qos, int retain);
+
+/*
+ * Ask the broker for the messages on a topic ("+" and "#" are wildcards).
+ * qos 0 or 1 is the most the broker will use for them. Messages longer
+ * than NET_MQTT_RX_MAX bytes, topic included, are skipped.
+ *
+ * @return 0 if the request is on its way, -1 if not connected, the topic
+ *         is not usable or the send buffer is full
+ */
+int mqtt_subscribe(struct net *n, const char *topic, int qos);
+int mqtt_unsubscribe(struct net *n, const char *topic);
+
+/* ------------------------------------------------------------------ */
 /* TCP                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -689,6 +804,14 @@ struct tcp_sock *tcp_connect(struct net *n, ip4_t dst, uint16_t dport,
  * tells when to try again.
  */
 uint16_t tcp_send(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16_t len);
+
+/*
+ * As tcp_send(), but nothing is transmitted yet: for putting a message
+ * together from several pieces so that it goes out in one segment. Follow
+ * it with tcp_send() for the last piece, or with tcp_flush().
+ */
+uint16_t tcp_queue(struct net *n, struct tcp_sock *s, const uint8_t *data, uint16_t len);
+void tcp_flush(struct net *n, struct tcp_sock *s);
 
 /* Fetch received data. Returns the number of bytes copied to buf. */
 uint16_t tcp_recv(struct net *n, struct tcp_sock *s, uint8_t *buf, uint16_t max);
@@ -731,6 +854,7 @@ void tcp_poll(struct net *n);
 void dhcp_poll(struct net *n);
 void dns_poll(struct net *n);
 void http_poll(struct net *n);
+void mqtt_poll(struct net *n);
 /* As ip4_send() and udp_send(), with the source address given (DHCP sends
  * from 0.0.0.0 until it has a lease) */
 int ip4_send_from(struct net *n, ip4_t src, ip4_t dst, uint8_t proto, uint16_t payload_len);
