@@ -12,6 +12,7 @@
 #include "board.h"
 #include "crypto.h"
 #include "bench_expect.h"
+#include "emac_check.h"
 
 /* A 32-bit timer, so that operations of several seconds can be timed
  * (the millisecond clock of board.c must be read every two seconds) */
@@ -36,9 +37,72 @@ volatile struct {
     uint32_t stack_ecdsa;
     uint32_t stack_aead;
     uint32_t stack_free;        /* room there was for the stack in this build */
+    uint32_t emac;              /* 1 if this build uses the EMAC routines */
+    uint32_t us10_mul256;       /* tenths of a microsecond: one 256-bit product */
+    uint32_t us10_redc256;      /* one Montgomery reduction */
+    uint32_t us10_addmul256;    /* one r += a * v */
+    uint32_t us10_mul256_c;     /* the same three, in C */
+    uint32_t us10_redc256_c;
+    uint32_t us10_addmul256_c;
+    uint32_t probe[13];         /* what single EMAC instructions did (see emac_probe) */
+    struct emac_check_result check;     /* EMAC against C, number for number */
 } g_bench;
 
 static uint8_t g_buf[1000], g_out[1016];
+
+#if CRYPTO_ASM_MUL
+/*
+ * What the EMAC really does, instruction by instruction, in unsigned
+ * integer mode, with x = FFFF0003 and y = FFFE0005:
+ *   out[0] ACC0 = low(x) * low(y)        expected 0000000F
+ *   out[1] ACC1 = high(x) * high(y)      expected FFFD0002
+ *   out[2] ACC2 = low(x) * high(y)       expected 0002FFFA
+ *   out[3] MACSR
+ * and where each accumulator's upper 16 bits are read: with all four
+ * cleared, 20 times high(x)^2 = 13 FFD8 0014 is put into accumulator n,
+ * and the two extension registers read:
+ *   out[4], out[5]    ACCext01, ACCext23 for n = 0
+ *   out[6], out[7]    for n = 1
+ *   out[8], out[9]    for n = 2
+ *   out[10], out[11]  for n = 3
+ * The 0013 shows where accumulator n's upper bits are. Then
+ *   out[12] ACCext23 after ACC3 is loaded with zero: is the 0013 gone?
+ */
+void emac_probe(uint32_t x, uint32_t y, volatile uint32_t out[13]);
+__asm__(".text\n.globl emac_probe\nemac_probe:\n"
+        " move.l %d2,-(%sp)\n move.l %d3,-(%sp)\n"
+        " move.l (12,%sp),%d0\n move.l (16,%sp),%d1\n move.l (20,%sp),%a0\n"
+        " moveq #0,%d2\n move.l #0x40,%macsr\n"
+        " move.l %d2,%acc0\n move.l %d2,%acc1\n move.l %d2,%acc2\n move.l %d2,%acc3\n"
+        " mac.w %d0l,%d1l,%acc0\n mac.w %d0u,%d1u,%acc1\n mac.w %d0l,%d1u,%acc2\n"
+        " move.l %acc0,%d3\n move.l %d3,(%a0)\n move.l %acc1,%d3\n move.l %d3,(4,%a0)\n"
+        " move.l %acc2,%d3\n move.l %d3,(8,%a0)\n move.l %macsr,%d3\n move.l %d3,(12,%a0)\n"
+        /* accumulator 0 */
+        " move.l %d2,%acc0\n move.l %d2,%acc1\n move.l %d2,%acc2\n move.l %d2,%acc3\n"
+        " moveq #19,%d3\n1: mac.w %d0u,%d0u,%acc0\n subq.l #1,%d3\n bpl.s 1b\n"
+        " move.l %accext01,%d3\n move.l %d3,(16,%a0)\n move.l %accext23,%d3\n move.l %d3,(20,%a0)\n"
+        /* accumulator 1 */
+        " move.l %d2,%acc0\n move.l %d2,%acc1\n move.l %d2,%acc2\n move.l %d2,%acc3\n"
+        " moveq #19,%d3\n2: mac.w %d0u,%d0u,%acc1\n subq.l #1,%d3\n bpl.s 2b\n"
+        " move.l %accext01,%d3\n move.l %d3,(24,%a0)\n move.l %accext23,%d3\n move.l %d3,(28,%a0)\n"
+        /* accumulator 2 */
+        " move.l %d2,%acc0\n move.l %d2,%acc1\n move.l %d2,%acc2\n move.l %d2,%acc3\n"
+        " moveq #19,%d3\n3: mac.w %d0u,%d0u,%acc2\n subq.l #1,%d3\n bpl.s 3b\n"
+        " move.l %accext01,%d3\n move.l %d3,(32,%a0)\n move.l %accext23,%d3\n move.l %d3,(36,%a0)\n"
+        /* accumulator 3 */
+        " move.l %d2,%acc0\n move.l %d2,%acc1\n move.l %d2,%acc2\n move.l %d2,%acc3\n"
+        " moveq #19,%d3\n4: mac.w %d0u,%d0u,%acc3\n subq.l #1,%d3\n bpl.s 4b\n"
+        " move.l %accext01,%d3\n move.l %d3,(40,%a0)\n move.l %accext23,%d3\n move.l %d3,(44,%a0)\n"
+        " move.l %d2,%acc3\n move.l %accext23,%d3\n move.l %d3,(48,%a0)\n"
+        " move.l (%sp)+,%d3\n move.l (%sp)+,%d2\n rts\n");
+#endif
+
+/* Tenths of a microsecond for one call, from the time of 200 */
+#define TIME_200(result, call) do { \
+        uint32_t t_ = DTCN0; \
+        for (int i_ = 0; i_ < 200; i_++) { call; } \
+        (result) = elapsed_us(t_) / 20u; \
+    } while (0)
 
 #define PAINT 0xA5C35A3Cu
 
@@ -135,6 +199,30 @@ int main(void) {
     g_bench.ms_ecdsa = elapsed_us(t0) / 1000u;
     g_bench.stack_ecdsa = stack_used();
     if (rc != 0 || memcmp(out, EXPECT_ECDSA, 64) != 0) g_bench.wrong |= 32;
+
+    /* The three inner routines: timed, and the EMAC ones compared with C */
+    {
+        static uint32_t a[8], b[8], t[16], r[8];
+        static const uint32_t m[8] = {0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad,
+                                      0xffffffff, 0xffffffff, 0x00000000, 0xffffffff};
+        for (int i = 0; i < 8; i++) {
+            a[i] = 0x9E3779B9u * (uint32_t)(i + 1);
+            b[i] = 0x85EBCA6Bu * (uint32_t)(i + 3);
+        }
+        TIME_200(g_bench.us10_mul256, crypto_mul256(t, a, b));
+        TIME_200(g_bench.us10_redc256, crypto_redc256(r, t, m, 0xee00bc4f));
+        TIME_200(g_bench.us10_addmul256, crypto_addmul256(r, a, 38));
+        TIME_200(g_bench.us10_mul256_c, crypto_mul256_c(t, a, b));
+        TIME_200(g_bench.us10_redc256_c, crypto_redc256_c(r, t, m, 0xee00bc4f));
+        TIME_200(g_bench.us10_addmul256_c, crypto_addmul256_c(r, a, 38));
+    }
+#if CRYPTO_ASM_MUL
+    g_bench.emac = 1;
+    emac_probe(0xFFFF0003, 0xFFFE0005, g_bench.probe);
+    if (emac_check(20000, 0x2545F491, (struct emac_check_result *)&g_bench.check) != 0) {
+        g_bench.wrong |= 64;
+    }
+#endif
 
     g_bench.all_correct = g_bench.wrong == 0;
     g_bench.done = 1;

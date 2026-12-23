@@ -170,6 +170,23 @@ int ecdsa_p256_sign(const uint8_t d[32], const uint8_t hash[32], uint8_t r[32], 
 /* ---- Helpers ---- */
 
 /* 1 if the two are equal; takes the same time wherever they differ */
+/*
+ * The inner routines of the public-key calculations: a 256 x 256 bit
+ * product, r += a * v, and a Montgomery reduction (see crypto.c for what
+ * each computes). Limbs are 32 bits, least significant first. With
+ * CRYPTO_ASM_MUL=1 the port supplies them; the _c versions are the
+ * portable ones and are always there to compare against.
+ */
+#ifndef CRYPTO_ASM_MUL
+#define CRYPTO_ASM_MUL 0
+#endif
+void crypto_mul256(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]);
+uint32_t crypto_addmul256(uint32_t r[8], const uint32_t a[8], uint32_t v);
+uint32_t crypto_redc256(uint32_t r[8], const uint32_t t[16], const uint32_t m[8], uint32_t m0inv);
+void crypto_mul256_c(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]);
+uint32_t crypto_addmul256_c(uint32_t r[8], const uint32_t a[8], uint32_t v);
+uint32_t crypto_redc256_c(uint32_t r[8], const uint32_t t[16], const uint32_t m[8], uint32_t m0inv);
+
 int crypto_equal(const void *a, const void *b, size_t len);
 /* Overwrite with zeros (not optimised away) */
 void crypto_wipe(void *p, size_t len);

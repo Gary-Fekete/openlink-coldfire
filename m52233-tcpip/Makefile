@@ -43,6 +43,17 @@ FW_SRC = port/m52233/main.c port/m52233/board.c port/m52233/fec.c \
 FW_HDR = port/m52233/board.h port/m52233/fec.h $(STACK_HDR)
 GDBSERVER ?= m68k-gdbserver
 
+# The public-key cryptography's inner routines are done with the chip's
+# EMAC unit (port/m52233/emac_mul.S);  EMAC=0  builds the C versions instead
+EMAC ?= 1
+ifeq ($(strip $(EMAC)),1)
+FW_EMAC_FLAGS = -DCRYPTO_ASM_MUL=1
+FW_EMAC_SRC = port/m52233/emac_mul.S
+else
+FW_EMAC_FLAGS = -DCRYPTO_ASM_MUL=0
+FW_EMAC_SRC =
+endif
+
 # The web server's password is given at build time and is not in the
 # sources:  make firmware WEB_PASSWORD=...  (letters, digits and - _ . only),
 # or put  WEB_PASSWORD = ...  in a file local.mk next to this Makefile, which
@@ -89,9 +100,10 @@ ifeq ($(strip $(TLS)),1)
 ifeq ($(wildcard port/m52233/tls_identity.h),)
 $(error TLS=1 needs port/m52233/tls_identity.h: run  make tls-identity  first)
 endif
-FW_CFLAGS += -DNET_WITH_TLS=1 -DNET_HTTP_CONNS=1 -DNET_TLS_TX_MAX=640
+FW_CFLAGS += -DNET_WITH_TLS=1 -DNET_HTTP_CONNS=1 -DNET_TLS_TX_MAX=640 $(FW_EMAC_FLAGS)
+FW_SRC += $(FW_EMAC_SRC)
 FW_LDFLAGS += -Wl,--defsym=STACK_SIZE=0xC00
-FW_TLS_NOTE = web server: HTTPS on port 443 (the stack's own TLS 1.3)
+FW_TLS_NOTE = web server: HTTPS on port 443 (the stack's own TLS 1.3; EMAC=$(strip $(EMAC)))
 FW_TLS_DEP = port/m52233/tls_identity.h
 else
 FW_CFLAGS += -DNET_WITH_TLS=0
@@ -197,12 +209,14 @@ flash: $(BUILD)/firmware.elf
 bench: $(BUILD)/bench.elf
 
 $(BUILD)/bench.elf: port/m52233/bench_crypto.c port/m52233/bench_expect.h port/m52233/board.c port/m52233/board.h \
-		port/m52233/libc_min.c port/m52233/startup.S port/m52233/m52233.ld stack/crypto.c stack/crypto.h
+		port/m52233/libc_min.c port/m52233/startup.S port/m52233/m52233.ld stack/crypto.c stack/crypto.h \
+		port/m52233/emac_mul.S port/m52233/emac_check.c port/m52233/emac_check.h FORCE
 	@mkdir -p $(BUILD)
 	$(FW_CC) $(FW_CPU) -std=gnu11 -Os -g -Wall -Wextra -Wshadow -ffunction-sections -fdata-sections \
-		-ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -Istack -Iport/m52233 \
+		-ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -Istack -Iport/m52233 $(FW_EMAC_FLAGS) \
 		$(FW_CPU) -nostdlib -nostartfiles -T port/m52233/m52233.ld -Wl,--gc-sections \
-		-o $@ port/m52233/startup.S port/m52233/bench_crypto.c port/m52233/board.c port/m52233/libc_min.c stack/crypto.c
+		-o $@ port/m52233/startup.S port/m52233/bench_crypto.c port/m52233/board.c port/m52233/libc_min.c stack/crypto.c \
+		port/m52233/emac_check.c $(FW_EMAC_SRC)
 	$(CROSS)size $@
 
 flash-bench: $(BUILD)/bench.elf

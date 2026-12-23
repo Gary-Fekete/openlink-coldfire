@@ -432,6 +432,74 @@ static void bn_mul(uint32_t *r, const uint32_t *a, int na, const uint32_t *b, in
     r[na + nb - 1] = c0;
 }
 
+/*
+ * The three routines in which nearly all the time of the public-key
+ * calculations is spent. These are the portable versions; a port whose
+ * processor has something better than 16 x 16 multiplications in C can
+ * supply crypto_mul256(), crypto_redc256() and crypto_addmul256() itself
+ * (CRYPTO_ASM_MUL=1: the M52233 port does, with the EMAC unit). The C
+ * versions are always compiled, under the _c names, so that a port can
+ * check its own against them.
+ */
+
+/* r[0..15] = a[0..7] * b[0..7]; r must not be a or b */
+void crypto_mul256_c(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]) {
+    bn_mul(r, a, 8, b, 8);
+}
+
+/* r[0..7] += a[0..7] * v; returns the limb that carries out */
+uint32_t crypto_addmul256_c(uint32_t r[8], const uint32_t a[8], uint32_t v) {
+    uint32_t c = 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t hi, lo;
+        muladd(a[i], v, r[i], c, &hi, &lo);
+        r[i] = lo;
+        c = hi;
+    }
+    return c;
+}
+
+/* Montgomery reduction: r[0..7] = the low 256 bits of (t + q * m) / 2^256,
+ * where q is chosen so that the division is exact (m0inv = -1/m mod 2^32);
+ * returns the bit above them. For t below m * 2^256 the result, carry
+ * included, is below 2m. r must not be t or m. */
+uint32_t crypto_redc256_c(uint32_t r[8], const uint32_t t_in[16], const uint32_t m[8],
+                          uint32_t m0inv) {
+    uint32_t t[17];
+
+    memcpy(t, t_in, 16 * sizeof(uint32_t));
+    t[16] = 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t q = t[i] * m0inv;
+        uint32_t c = 0;
+        for (int j = 0; j < 8; j++) {
+            uint32_t hi, lo;
+            muladd(q, m[j], t[i + j], c, &hi, &lo);
+            t[i + j] = lo;
+            c = hi;
+        }
+        for (int k = i + 8; k < 17; k++) {      /* always to the top: no early exit */
+            uint32_t lo = t[k] + c;
+            c = lo < c;
+            t[k] = lo;
+        }
+    }
+    memcpy(r, t + 8, 8 * sizeof(uint32_t));
+    return t[16];
+}
+
+#if !CRYPTO_ASM_MUL
+void crypto_mul256(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]) {
+    crypto_mul256_c(r, a, b);
+}
+uint32_t crypto_addmul256(uint32_t r[8], const uint32_t a[8], uint32_t v) {
+    return crypto_addmul256_c(r, a, v);
+}
+uint32_t crypto_redc256(uint32_t r[8], const uint32_t t[16], const uint32_t m[8], uint32_t m0inv) {
+    return crypto_redc256_c(r, t, m, m0inv);
+}
+#endif
+
 static void bn_from_be(uint32_t r[8], const uint8_t in[32]) {
     for (int i = 0; i < 8; i++) {
         r[i] = load_be32(in + 28 - 4 * i);
@@ -607,13 +675,7 @@ static void fe_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
 
 static void fe_fold(uint32_t r[8], const uint32_t *high, uint32_t extra) {
     /* r += 38 * (high[0..7] + extra * 2^256), with carries folded in */
-    uint32_t c = 0;
-    for (int i = 0; i < 8; i++) {
-        uint32_t hi, lo;
-        muladd(high[i], 38, r[i], c, &hi, &lo);
-        r[i] = lo;
-        c = hi;
-    }
+    uint32_t c = crypto_addmul256(r, high, 38);
     c = bn_add_small(r, (c + extra * 38) * 38, 8);
     bn_add_small(r, c * 38, 8);
 }
@@ -621,19 +683,16 @@ static void fe_fold(uint32_t r[8], const uint32_t *high, uint32_t extra) {
 static void fe_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
     uint32_t t[16];
 
-    bn_mul(t, a, 8, b, 8);
+    crypto_mul256(t, a, b);
     memcpy(r, t, 8 * sizeof(uint32_t));
     fe_fold(r, t + 8, 0);
 }
 
 static void fe_mul_small(uint32_t r[8], const uint32_t a[8], uint32_t v) {
-    uint32_t c = 0;
-    for (int i = 0; i < 8; i++) {
-        uint32_t hi, lo;
-        muladd(a[i], v, 0, c, &hi, &lo);
-        r[i] = lo;
-        c = hi;
-    }
+    uint32_t t[8];
+    memset(t, 0, sizeof(t));
+    uint32_t c = crypto_addmul256(t, a, v);
+    memcpy(r, t, sizeof(t));
     c = bn_add_small(r, c * 38, 8);     /* c < v, so c * 38 fits for v < 2^26 */
     bn_add_small(r, c * 38, 8);
 }
@@ -669,7 +728,7 @@ const uint8_t X25519_BASE[32] = {9};
 
 enum { XJ_LADDER = 0, XJ_INVERT, XJ_DONE };
 
-#define X25519_LADDER_STEPS 4   /* per call of x25519_step(): about 9 ms at 60 MHz */
+#define X25519_LADDER_STEPS 4   /* per call of x25519_step(): about 9 ms at 60 MHz in C, 2 ms with the EMAC */
 #define X25519_INVERT_STEPS 16  /* ... about 7 ms */
 
 void x25519_begin(struct x25519_job *j, const uint8_t scalar[32], const uint8_t point[32]) {
@@ -822,37 +881,13 @@ static void mod_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8], con
 /* r = a * b / 2^256 mod m (Montgomery multiplication), for a and b below m */
 static void mont_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8],
                      const struct modulus *mod) {
-    const uint32_t *m = mod->m;
-    uint32_t t[10], d[8];
-    uint32_t hi, lo, c;
+    uint32_t t[16], u[8], d[8];
 
-    memset(t, 0, sizeof(t));
-    for (int i = 0; i < 8; i++) {
-        c = 0;
-        for (int j = 0; j < 8; j++) {
-            muladd(a[j], b[i], t[j], c, &hi, &lo);
-            t[j] = lo;
-            c = hi;
-        }
-        lo = t[8] + c;
-        t[9] = lo < c;
-        t[8] = lo;
-
-        uint32_t q = t[0] * mod->m0inv;
-        muladd(q, m[0], t[0], 0, &hi, &lo);     /* lo is zero by the choice of q */
-        c = hi;
-        for (int j = 1; j < 8; j++) {
-            muladd(q, m[j], t[j], c, &hi, &lo);
-            t[j - 1] = lo;
-            c = hi;
-        }
-        lo = t[8] + c;
-        t[7] = lo;
-        t[8] = t[9] + (lo < c);
-    }
+    crypto_mul256(t, a, b);
+    uint32_t top = crypto_redc256(u, t, mod->m, mod->m0inv);
     /* the result is below 2m: subtract m once if it is not below m */
-    uint32_t borrow = bn_sub(d, t, m, 8);
-    bn_select(r, d, t, t[8] | (1u - borrow), 8);
+    uint32_t borrow = bn_sub(d, u, mod->m, 8);
+    bn_select(r, d, u, top | (1u - borrow), 8);
 }
 
 static void modulus_init(struct modulus *mod, const uint32_t *m) {
