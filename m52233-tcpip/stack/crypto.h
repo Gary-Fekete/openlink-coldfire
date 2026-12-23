@@ -181,6 +181,12 @@ int ecdsa_p256_sign(const uint8_t d[32], const uint8_t hash[32], uint8_t r[32], 
 #define CRYPTO_ASM 0
 #endif
 void crypto_mul256(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]);
+void crypto_sqr256(uint32_t r[16], const uint32_t a[8]);            /* r = a * a; r is not a */
+/* crypto_redc256() for the P-256 prime alone, whose form lets the
+ * reduction be done with additions and subtractions only */
+uint32_t crypto_redc_p256(uint32_t r[8], const uint32_t t[16]);
+void crypto_sqr256_c(uint32_t r[16], const uint32_t a[8]);
+uint32_t crypto_redc_p256_c(uint32_t r[8], const uint32_t t[16]);
 uint32_t crypto_addmul256(uint32_t r[8], const uint32_t a[8], uint32_t v);
 uint32_t crypto_redc256(uint32_t r[8], const uint32_t t[16], const uint32_t m[8], uint32_t m0inv);
 /* Additions and subtractions of 256-bit numbers, replaceable in the same

@@ -3,6 +3,10 @@
  * versions in stack/crypto.c, number for number: with numbers made of the
  * extreme limbs in every combination a generator comes up with, and with
  * random ones. Run by the benchmark firmware, on the chip.
+ *
+ * The square and the P-256 reduction are compared with the general C
+ * product and reduction, not with their own C versions, so on a PC
+ * (tests/test_bignum.c) the same code checks those C versions.
  */
 #include <stdint.h>
 #include <string.h>
@@ -177,6 +181,39 @@ unsigned asm_check(unsigned rounds, uint32_t seed, struct asm_check_result *res)
                 res->first_bad_what = 7;
             }
             res->bad_addif++;
+            bad++;
+        }
+        /* the square, against the product of a number with itself */
+        number(a, 8, n < 2 ? 1 : (n >> 1) % 3);
+        crypto_mul256_c(p1, a, a);
+        memset(p2, 0xA5, sizeof(p2));
+        crypto_sqr256(p2, a);
+        if (memcmp(p1, p2, sizeof(p1)) != 0) {
+            if (!bad) {
+                res->first_bad_round = n;
+                res->first_bad_what = 8;
+            }
+            res->bad_sqr++;
+            bad++;
+        }
+
+        /* the reduction for the P-256 prime, against the general one */
+        static const uint32_t p256[8] = {0xffffffff, 0xffffffff, 0xffffffff, 0x00000000,
+                                         0x00000000, 0x00000000, 0x00000001, 0xffffffff};
+        number(t, 16, n < 4 ? 1 : n < 8 ? 0 : (n >> 1) % 3);
+        if (n >= 4 && n < 8) {
+            memset(t, 0, sizeof(t));            /* zero, and single low limbs */
+            t[n - 4] = n == 4 ? 0 : 0xFFFFFFFF;
+        }
+        c1 = crypto_redc256_c(r1, t, p256, 1);  /* -1/p mod 2^32 is 1 */
+        memset(r2, 0xA5, sizeof(r2));
+        c2 = crypto_redc_p256(r2, t);
+        if (c1 != c2 || memcmp(r1, r2, sizeof(r1)) != 0) {
+            if (!bad) {
+                res->first_bad_round = n;
+                res->first_bad_what = 9;
+            }
+            res->bad_redc_p256++;
             bad++;
         }
         res->rounds = n + 1;

@@ -195,6 +195,67 @@ crypto_mul256:
     .size   crypto_mul256, .-crypto_mul256
 
 /* ------------------------------------------------------------------ */
+/* void crypto_sqr256(uint32_t r[16], const uint32_t a[8]);            */
+/* r = a * a; r is not a                                               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * In a square every product a[i] * a[j] with i and j different comes
+ * twice. The EMAC can add a product shifted left by one bit ("<<"), so
+ * such a pair is multiplied once and counted twice: 36 limb products
+ * instead of 64. Of a limb's own square, low x high comes twice as well.
+ */
+.macro MACS_TWICE x, y, z
+    mac.w   %d0l,%d1l,<<,%acc\x
+    mac.w   %d0l,%d1u,<<,%acc\y
+    mac.w   %d0u,%d1l,<<,%acc\y
+    mac.w   %d0u,%d1u,<<,%acc\z
+.endm
+
+.macro MACS_SQUARE x, y, z
+    mac.w   %d0l,%d0l,%acc\x
+    mac.w   %d0l,%d0u,<<,%acc\y
+    mac.w   %d0u,%d0u,%acc\z
+.endm
+
+/* a in a0 */
+.macro SQR_COLUMN k, x, y, z
+  .irp i,0,1,2,3,4,5,6,7
+    .if (\k - \i <= 7) && (\i < \k - \i)
+    move.l  (4*\i,%a0),%d0
+    move.l  (4*(\k-\i),%a0),%d1
+    MACS_TWICE \x, \y, \z
+    .endif
+    .if 2 * \i == \k
+    move.l  (4*\i,%a0),%d0
+    MACS_SQUARE \x, \y, \z
+    .endif
+  .endr
+    COLUMN_SUM  \x, \y
+    move.l  %d3,(4*\k,%a2)
+    COLUMN_DONE \x, \y
+.endm
+
+    .globl  crypto_sqr256
+    .type   crypto_sqr256,@function
+crypto_sqr256:
+    lea     (-28,%sp),%sp
+    movem.l %d2-%d7/%a2,(%sp)
+    move.l  (32,%sp),%a2        | r
+    move.l  (36,%sp),%a0        | a
+    EMAC_START
+  .irp k,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14
+    WITH_ROLES SQR_COLUMN, \k
+  .endr
+    move.l  %acc0,%d3           | limb 15, as in crypto_mul256
+    add.l   %d2,%d3
+    move.l  %d3,(60,%a2)
+    movem.l (%sp),%d2-%d7/%a2
+    lea     (28,%sp),%sp
+    rts
+    .size   crypto_sqr256, .-crypto_sqr256
+
+/* ------------------------------------------------------------------ */
 /* uint32_t crypto_addmul256(uint32_t r[8], const uint32_t a[8],       */
 /*                           uint32_t v);                              */
 /* r += a * v, returns the limb that carries out                       */

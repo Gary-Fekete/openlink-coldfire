@@ -48,6 +48,9 @@ volatile struct {
     uint32_t us10_modfix256;    /* one "subtract m if not below m" */
     uint32_t us10_add256_c;
     uint32_t us10_modfix256_c;
+    uint32_t us10_sqr256;       /* one square */
+    uint32_t us10_redc_p256;    /* one reduction for the P-256 prime */
+    uint32_t us10_redc_p256_c;
     uint32_t probe[13];         /* what single EMAC instructions did (see emac_probe) */
     struct asm_check_result check;      /* assembly against C, number for number */
 } g_bench;
@@ -223,6 +226,9 @@ int main(void) {
         TIME_200(g_bench.us10_modfix256, crypto_modfix256(r, 0, m));
         TIME_200(g_bench.us10_add256_c, crypto_add256_c(r, a, b));
         TIME_200(g_bench.us10_modfix256_c, crypto_modfix256_c(r, 0, m));
+        TIME_200(g_bench.us10_sqr256, crypto_sqr256(t, a));
+        TIME_200(g_bench.us10_redc_p256, crypto_redc_p256(r, t));
+        TIME_200(g_bench.us10_redc_p256_c, crypto_redc_p256_c(r, t));
     }
 #if CRYPTO_ASM
     g_bench.emac = 1;

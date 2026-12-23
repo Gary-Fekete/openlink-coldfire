@@ -448,6 +448,74 @@ void crypto_mul256_c(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]) {
     bn_mul(r, a, 8, b, 8);
 }
 
+/* r[0..15] = a[0..7] squared; r must not be a */
+void crypto_sqr256_c(uint32_t r[16], const uint32_t a[8]) {
+    bn_mul(r, a, 8, a, 8);
+}
+
+/*
+ * Montgomery reduction for the P-256 prime p = 2^256 - 2^224 + 2^192 +
+ * 2^96 - 1, with the same result as crypto_redc256() gives for it, but
+ * without a single multiplication.
+ *
+ * The reduction adds q * p to t, with the 256-bit q chosen so that the low
+ * 256 bits of the sum are zero, and takes the high half. For this prime
+ *
+ *     t + q * p = t + q * 2^256 - q * 2^224 + q * 2^192 + q * 2^96 - q
+ *
+ * so limb i of the sum is
+ *
+ *     t[i] + q[i-8] - q[i-7] + q[i-6] + q[i-3] - q[i]      (+ carry)
+ *
+ * taking q[k] as zero outside 0..7. In limbs 0 to 7 the "- q[i]" has to
+ * make the limb zero, which says what q[i] is: the low 32 bits of all the
+ * rest. In limbs 8 to 15 there is no q[i] and the low 32 bits are the
+ * result. So one pass over the 16 limbs does it, with a carry that can be
+ * anything from -1 to 3 and is kept, with the limb, as a signed 64-bit
+ * number in two words.
+ */
+uint32_t crypto_redc_p256_c(uint32_t r[8], const uint32_t t[16]) {
+    uint32_t q[8];
+    uint32_t lo, hi = 0;        /* hi:lo, two's complement */
+
+    for (int i = 0; i < 16; i++) {
+        uint32_t x;
+
+        lo = hi;                                /* what carried from the limb below */
+        hi = 0u - (hi >> 31);                   /* with its sign */
+        x = t[i];
+        lo += x;
+        hi += lo < x;
+        if (i >= 8) {
+            x = q[i - 8];
+            lo += x;
+            hi += lo < x;
+        }
+        if (i >= 6 && i <= 13) {
+            x = q[i - 6];
+            lo += x;
+            hi += lo < x;
+        }
+        if (i >= 3 && i <= 10) {
+            x = q[i - 3];
+            lo += x;
+            hi += lo < x;
+        }
+        if (i >= 7 && i <= 14) {
+            x = q[i - 7];
+            hi -= lo < x;
+            lo -= x;
+        }
+        if (i < 8) {
+            q[i] = lo;
+        } else {
+            r[i - 8] = lo;
+        }
+    }
+    crypto_wipe(q, sizeof(q));
+    return hi;
+}
+
 /* r[0..7] += a[0..7] * v; returns the limb that carries out */
 uint32_t crypto_addmul256_c(uint32_t r[8], const uint32_t a[8], uint32_t v) {
     uint32_t c = 0;
@@ -541,6 +609,12 @@ void crypto_addif256(uint32_t r[8], const uint32_t m[8], uint32_t yes) {
 }
 void crypto_mul256(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]) {
     crypto_mul256_c(r, a, b);
+}
+void crypto_sqr256(uint32_t r[16], const uint32_t a[8]) {
+    crypto_sqr256_c(r, a);
+}
+uint32_t crypto_redc_p256(uint32_t r[8], const uint32_t t[16]) {
+    return crypto_redc_p256_c(r, t);
 }
 uint32_t crypto_addmul256(uint32_t r[8], const uint32_t a[8], uint32_t v) {
     return crypto_addmul256_c(r, a, v);
@@ -733,7 +807,11 @@ static void fe_fold(uint32_t r[8], const uint32_t *high, uint32_t extra) {
 static void fe_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
     uint32_t t[16];
 
-    crypto_mul256(t, a, b);
+    if (a == b) {               /* which numbers, not what they are: no secret in this */
+        crypto_sqr256(t, a);
+    } else {
+        crypto_mul256(t, a, b);
+    }
     memcpy(r, t, 8 * sizeof(uint32_t));
     fe_fold(r, t + 8, 0);
 }
@@ -929,8 +1007,14 @@ static void mont_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8],
                      const struct modulus *mod) {
     uint32_t t[16];
 
-    crypto_mul256(t, a, b);     /* a and b are done with here, so r may be either */
-    uint32_t top = crypto_redc256(r, t, mod->m, mod->m0inv);
+    if (a == b) {               /* which numbers, not what they are: no secret in this */
+        crypto_sqr256(t, a);
+    } else {
+        crypto_mul256(t, a, b);
+    }
+    /* a and b are done with here, so r may be either */
+    uint32_t top = mod->m == P256_P ? crypto_redc_p256(r, t)
+                                    : crypto_redc256(r, t, mod->m, mod->m0inv);
     /* the result is below 2m: subtract m once if it is not below m */
     crypto_modfix256(r, top, mod->m);
 }

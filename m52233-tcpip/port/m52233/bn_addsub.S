@@ -155,3 +155,81 @@ crypto_addif256:
     move.l  (%sp)+,%d2
     rts
     .size   crypto_addif256, .-crypto_addif256
+
+/* ------------------------------------------------------------------ */
+/* uint32_t crypto_redc_p256(uint32_t r[8], const uint32_t t[16]);     */
+/* Montgomery reduction for the P-256 prime; returns the bit above r.  */
+/* r is not t                                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * See crypto_redc_p256_c() in stack/crypto.c for why this works. Limb i
+ * of t + q * p is
+ *
+ *     t[i] + q[i-8] - q[i-7] + q[i-6] + q[i-3] - q[i]      (+ carry)
+ *
+ * (q[k] is zero outside 0..7). In limbs 0 to 7 the low 32 bits of all but
+ * the last term are q[i]; in limbs 8 to 15 they are limb i - 8 of the
+ * result. The limb and its carry, which can be negative, are the signed
+ * 64-bit number d1:d0.
+ *
+ * t in a0, r in a1, q on the stack, d2 zero.
+ */
+    .equ    P256_FRAME, 36          | q[8], then d2
+
+/* add or subtract the limb at offset off from register base */
+.macro PLUS off, base
+    add.l   (\off,\base),%d0
+    addx.l  %d2,%d1
+.endm
+
+.macro MINUS off, base
+    sub.l   (\off,\base),%d0
+    subx.l  %d2,%d1
+.endm
+
+.macro P256_LIMB i
+    move.l  %d1,%d0                 | what carried from the limb below
+    add.l   %d1,%d1                 | its sign into the X flag
+    subx.l  %d1,%d1                 | d1 = 0 or -1: the carry is now d1:d0
+    PLUS    4*\i, %a0               | t[i]
+  .if \i >= 8
+    PLUS    4*(\i-8), %sp           | q[i-8]
+  .endif
+  .if (\i >= 6) && (\i <= 13)
+    PLUS    4*(\i-6), %sp           | q[i-6]
+  .endif
+  .if (\i >= 3) && (\i <= 10)
+    PLUS    4*(\i-3), %sp           | q[i-3]
+  .endif
+  .if (\i >= 7) && (\i <= 14)
+    MINUS   4*(\i-7), %sp           | q[i-7]
+  .endif
+  .if \i < 8
+    move.l  %d0,(4*\i,%sp)          | q[i]
+  .else
+    move.l  %d0,(4*(\i-8),%a1)      | r[i-8]
+  .endif
+.endm
+
+    .globl  crypto_redc_p256
+    .type   crypto_redc_p256,@function
+crypto_redc_p256:
+    lea     (-P256_FRAME,%sp),%sp
+    move.l  %d2,(32,%sp)
+    move.l  (P256_FRAME+4,%sp),%a1  | r
+    move.l  (P256_FRAME+8,%sp),%a0  | t
+    moveq   #0,%d2
+    moveq   #0,%d1
+  .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    P256_LIMB \i
+  .endr
+    move.l  %d1,%d0                 | what carried out of limb 15: 0 or 1
+    | q depends on secret numbers: do not leave it on the stack
+  .irp i,0,1,2,3,4,5,6,7
+    move.l  %d2,(4*\i,%sp)
+  .endr
+    move.l  (32,%sp),%d2
+    lea     (P256_FRAME,%sp),%sp
+    rts
+    .size   crypto_redc_p256, .-crypto_redc_p256

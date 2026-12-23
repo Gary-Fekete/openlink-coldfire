@@ -121,7 +121,7 @@ tls-identity:
 all: test
 
 test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp $(BUILD)/test_dns \
-      $(BUILD)/test_http $(BUILD)/test_mqtt
+      $(BUILD)/test_http $(BUILD)/test_mqtt $(BUILD)/test_bignum
 	./$(BUILD)/test_net
 	./$(BUILD)/test_tcp
 	./$(BUILD)/test_tcp_idle
@@ -129,6 +129,11 @@ test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_d
 	./$(BUILD)/test_dns
 	./$(BUILD)/test_http
 	./$(BUILD)/test_mqtt
+	./$(BUILD)/test_bignum
+
+$(BUILD)/test_bignum: tests/test_bignum.c port/m52233/asm_check.c port/m52233/asm_check.h stack/crypto.c stack/crypto.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -Iport/m52233 -o $@ tests/test_bignum.c port/m52233/asm_check.c stack/crypto.c
 
 $(BUILD)/test_mqtt: tests/test_mqtt.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
 	@mkdir -p $(BUILD)

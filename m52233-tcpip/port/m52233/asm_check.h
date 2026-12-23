@@ -12,8 +12,10 @@ struct asm_check_result {
     uint32_t bad_small;         /* ... crypto_addsmall256() or crypto_subsmall256() */
     uint32_t bad_modfix;        /* ... crypto_modfix256() */
     uint32_t bad_addif;         /* ... crypto_addif256() */
+    uint32_t bad_sqr;           /* ... crypto_sqr256(), against the C product a * a */
+    uint32_t bad_redc_p256;     /* ... crypto_redc_p256(), against the general C reduction */
     uint32_t first_bad_round;
-    uint32_t first_bad_what;    /* 1 product, 2 addmul, 3 reduction, 4 add/sub, 5 small, 6 modfix, 7 addif */
+    uint32_t first_bad_what;    /* 1 product, 2 addmul, 3 reduction, 4 add/sub, 5 small, 6 modfix, 7 addif, 8 square, 9 P-256 reduction */
 };
 
 /* Returns the number of differences found (0 is the only good answer) */
