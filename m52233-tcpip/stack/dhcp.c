@@ -194,6 +194,7 @@ static void dhcp_unbind(struct net *n) {
     net_set_ip4(n, IP4_ANY, IP4_ANY, IP4_ANY);
     d->dns = IP4_ANY;
     d->have_lease = 0;
+    dns_flush(n);           /* remembered answers belong to the network we had */
     /* Look for a server first: the application may set a fallback address
      * in the callback, and that must not go into the DISCOVER */
     dhcp_restart(n);
@@ -312,6 +313,7 @@ static void dhcp_bind(struct net *n, const struct dhcp_reply *r) {
     }
 
     net_set_ip4(n, r->yiaddr, mask, router);
+    dns_flush(n);           /* a new network may answer differently */
     net_announce(n);
     if (d->event) {
         d->event(n, 1);

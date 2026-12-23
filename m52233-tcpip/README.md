@@ -10,16 +10,18 @@ network attacks; see "Security" for what that covers and what it does not.
 A DHCP client was added the same day. It is tested against dnsmasq on a
 virtual link and on the board: the board obtained a lease from dnsmasq over
 the cable and kept it renewed, and falls back to its fixed address when no
-server answers.
+server answers. A DNS resolver followed; it is tested against dnsmasq on a
+virtual link and on the board, which looked a name up at the name server it
+had been given by DHCP.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`. Interface in `net.h`, sizes in `net_config.h` |
+| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`. Interface in `net.h`, sizes in `net_config.h` |
 | `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
-| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`; `interop.sh` (against Linux), `interop_dhcp.sh` (against dnsmasq); `board_test.py` (against a real board) |
+| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`; `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
 ## Building and testing
 
@@ -27,7 +29,7 @@ server answers.
 |---|---|---|
 | `make test` | Unit tests with address and undefined-behaviour sanitizers | gcc |
 | `make interop` | Runs the stack on a TAP device in a private network namespace and exercises it with `ping` and Python sockets | gcc, no root |
-| `make interop-dhcp` | The DHCP client against dnsmasq, the same way; about 80 s | gcc, dnsmasq, no root |
+| `make interop-dhcp` | The DHCP client and the DNS resolver against dnsmasq, the same way; about 80 s | gcc, dnsmasq, no root |
 | `python3 tests/board_test.py <address> [--idle]` | Ping, UDP and TCP echo, many clients and the error-reply limit against a real board | a board on the network, no root |
 | `make firmware` | Builds `build/firmware.elf` and `.s19` | `m68k-elf-gcc` |
 | `make flash` | Programs the board | OpenLink ColdFire's `m68k-gdbserver` |
@@ -47,7 +49,9 @@ server answers.
   selective acknowledgement, window scaling or delayed acknowledgement.
 - **DHCP client:** gets the address, subnet mask, router and name server,
   and renews the lease at the times the server gives; see "DHCP" below.
-- **Not there yet:** DNS, IPv6.
+- **DNS resolver:** looks up the IPv4 address of a host name at a name
+  server, follows aliases, and remembers answers; see "DNS" below.
+- **Not there yet:** IPv6.
 
 All state is in one `struct net`; there is no dynamic memory. Headers are
 read and written byte by byte, so the code does not depend on byte order: it
@@ -80,6 +84,37 @@ dhcp_start(&net, on_dhcp);      /* when the link comes up */
   stored in the `sname` and `file` fields (option overload).
 - **Existing TCP connections** do not survive a change of address.
 
+## DNS
+
+```c
+static void on_result(struct net *n, const char *name, ip4_t addr, void *user) {
+    /* addr is the host's address, or IP4_ANY if there is none */
+}
+
+dns_resolve(&net, "example.com", on_result, NULL);
+```
+
+- **The answer comes through the callback:** at once if the name is an
+  address written out ("192.168.1.10") or the answer is remembered, otherwise
+  when the server answers. A query is sent three times (after 1 and 2 more
+  seconds) and given up after 7 seconds.
+- **The name server** is the one DHCP gave, unless `dns_set_server()` sets
+  another.
+- **Aliases** (CNAME records) in the answer are followed to the address.
+- **Answers are remembered** for the lifetime the server gives them, at most
+  an hour, in a cache of `NET_DNS_CACHE` (4) names. The cache is emptied when
+  DHCP changes the address.
+- **It uses** one UDP socket per look-up in progress, at most
+  `NET_DNS_QUERIES` (2) at a time; `dns_resolve()` returns -1 if it cannot
+  start. Names are limited to `NET_DNS_NAME_MAX` - 1 (63) characters.
+- **Against forged answers** each query has an unpredictable number and its
+  own unpredictable source port (about 30 bits together), and an answer is
+  taken only from the server asked, to that port, with that number,
+  repeating the question. Records about other names are not believed.
+- **Not implemented:** IPv6 addresses (AAAA), answers over TCP (an answer too
+  long for UDP is a failure), a second name server, search domains, EDNS,
+  DNSSEC, and remembering that a name does not exist.
+
 ## Test results (2026-12-22)
 
 On the PC:
@@ -90,6 +125,8 @@ On the PC:
 | `make test`, TCP (`test_tcp`) | 258 checks, 0 failures; 300,000 hostile segments against an open connection with no fault |
 | `make test`, idle timeout (`test_tcp_idle`) | 13 checks, 0 failures |
 | `make test`, DHCP against a simulated server (`test_dhcp`) | 254 checks, 0 failures; 300,000 damaged replies and 100,000 of pure noise with no fault |
+| `make test`, DNS against a simulated name server (`test_dns`) | 23,844 checks, 0 failures (most are per-iteration checks); 300,000 damaged answers and 100,000 datagrams of noise with no fault; 14 kinds of forged answer ignored |
+| `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
 | `make interop-dhcp`, DHCP against dnsmasq 2.93 | Address, mask, router, name server and lease taken as given; fallback address in use before the server started and gone afterwards; ping, UDP and TCP on the leased address; lease renewed after 60 s; no refusals in the server's log |
 | TCP echo between two stacks over a line with up to 30% loss, duplicates and reordering | 50 kB intact in every one of 26 runs |
 | `make interop`: ping (default size, 1472 bytes, flood of 500) | No loss |
@@ -109,10 +146,14 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | DHCP server (dnsmasq 2.93, two-minute leases) started on the PC while the board was on its fixed address | Board took 192.168.50.123 within 16 s and stopped answering on the fixed address; the server recorded its MAC and the host name "coldfire" |
 | `board_test.py --idle` on the leased address | All passed |
 | Lease renewal on the board | Renewed 4 times in 260 s (every 55 to 60 s, as the server asked); address kept throughout |
+| Name look-up on the board (dnsmasq as DHCP and name server on the cable) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
-Not tested: a renewal refused by a real server (simulated server only); a
-network with more than one DHCP server or with a relay; a connection opened
+Not tested: on the board, a name that does not exist, an alias, or a name
+server that does not answer (PC build only); a name server on the internet
+or one that answers slowly; a
+renewal refused by a real server (simulated server only); a network with
+more than one DHCP server or with a relay; a connection opened
 from the board (`tcp_connect`) against a real peer; a real connection flood
 on the board (it needs raw packets, so it was run on the PC build only);
 10 Mbit/s and half-duplex links.
@@ -147,6 +188,10 @@ What it does not protect against:
   The client only checks that a reply matches its own request (an
   unpredictable transaction number and its MAC address), which stops
   forgeries from outside the network segment, not from a machine on it.
+- **Forged DNS answers from a machine that sees the query.** Plain DNS has
+  no authentication. The query number and port keep out forgeries from
+  machines that cannot see the query; anyone on the path, and the name
+  server itself, can answer what they like.
 - **Weak randomness at power-up.** The secret key is made from the arrival
   times of frames and of the link coming up, measured to 33 ns. No hardware
   random number generator is used. Before any traffic has arrived the key
@@ -167,12 +212,15 @@ independent review.
   and keeps asking; a lease, when it comes, replaces that. MAC
   02:CF:52:23:30:01. All in `port/m52233/main.c`. `g_main` and `g_net.dhcp`
   show the state in a debugger.
+- **Name look-up:** as a demonstration, after each DHCP lease the firmware
+  looks up `coldfire-test.lan` (`DEMO_LOOKUP_NAME`; remove the definition to
+  leave it out) and stores the result in `g_main`.
 - **Services:** ping, UDP echo on port 7, TCP echo on port 7.
 - **LEDs:** 0 blinks while the main loop runs, 1 shows the link, 2 and 3
   toggle on received and transmitted frames.
 - **Polled, no interrupts.** Time comes from PIT0 read as a free-running
   counter.
-- **Size:** 17.5 kB of flash, 19.2 kB of the 32 kB RAM (three TCP connections).
+- **Size:** 20.2 kB of flash, 19.7 kB of the 32 kB RAM (three TCP connections).
   The largest twelve stack frames add up to 828 bytes of the 2 kB reserved.
 - **Flash configuration field:** `startup.S` places explicit zero words at
   0x400 to 0x417 and code after them. Never let code occupy that range: the

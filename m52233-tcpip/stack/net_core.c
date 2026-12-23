@@ -128,6 +128,7 @@ void net_poll(struct net *n, uint32_t now_ms) {
     arp_poll(n);
     tcp_poll(n);
     dhcp_poll(n);
+    dns_poll(n);
 }
 
 /* ------------------------------------------------------------------ */

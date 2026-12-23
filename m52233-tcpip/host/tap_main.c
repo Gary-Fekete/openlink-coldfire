@@ -8,6 +8,10 @@
  * With "dhcp" the address comes from a DHCP server; the fallback address,
  * if given, is used until a server answers.
  *
+ * Environment: RESOLVE="name1 name2 ..." looks those names up, one after
+ * the other, once there is an address, and prints the results. DNS_SERVER
+ * sets the name server (otherwise the one from DHCP is used).
+ *
  * Services: UDP echo on port 7, TCP echo on port 7.
  */
 #define _DEFAULT_SOURCE
@@ -99,6 +103,55 @@ static void show_ip(const char *label, ip4_t a) {
            (unsigned)((a >> 8) & 255), (unsigned)(a & 255));
 }
 
+/* The names in RESOLVE, looked up one after the other */
+static char g_names[512];
+static char *g_next_name;
+
+static void resolve_next(struct net *n);
+
+static void dns_result(struct net *n, const char *name, ip4_t addr, void *user) {
+    (void)user;
+    if (addr != IP4_ANY) {
+        printf("dns: %s ->", name);
+        show_ip("", addr);
+        printf("\n");
+    } else {
+        printf("dns: %s -> no address\n", name);
+    }
+    fflush(stdout);
+    resolve_next(n);
+}
+
+static void resolve_next(struct net *n) {
+    while (g_next_name && *g_next_name) {
+        char *name = g_next_name;
+        char *end = strchr(name, ' ');
+        if (end) {
+            *end = '\0';
+            g_next_name = end + 1;
+        } else {
+            g_next_name = NULL;
+        }
+        if (*name == '\0') {
+            continue;
+        }
+        if (dns_resolve(n, name, dns_result, NULL) == 0) {
+            return;                 /* the callback carries on from here */
+        }
+        printf("dns: %s -> could not be looked up\n", name);
+        fflush(stdout);
+    }
+}
+
+static void resolve_start(struct net *n) {
+    const char *names = getenv("RESOLVE");
+    if (names && !g_names[0]) {
+        snprintf(g_names, sizeof(g_names), "%s", names);
+        g_next_name = g_names;
+        resolve_next(n);
+    }
+}
+
 static void dhcp_event(struct net *n, int bound) {
     if (bound) {
         show_ip("dhcp: bound", n->ip);
@@ -107,6 +160,8 @@ static void dhcp_event(struct net *n, int bound) {
         show_ip(" dns", n->dhcp.dns);
         show_ip(" server", n->dhcp.server);
         printf(" lease %u s (renew at %u s)\n", (unsigned)n->dhcp.lease_s, (unsigned)n->dhcp.t1_s);
+        fflush(stdout);
+        resolve_start(n);
     } else {
         printf("dhcp: address lost\n");
     }
@@ -162,6 +217,12 @@ int main(int argc, char **argv) {
     } else {
         net_set_ip4(&net, parse_ip(argv[2]), parse_ip(argv[3]), IP4_ANY);
     }
+    if (getenv("DNS_SERVER")) {
+        dns_set_server(&net, parse_ip(getenv("DNS_SERVER")));
+    }
+    if (!use_dhcp) {
+        resolve_start(&net);
+    }
 
     for (;;) {
         struct pollfd pfd = {g_fd, POLLIN, 0};
@@ -186,6 +247,11 @@ int main(int argc, char **argv) {
     if (use_dhcp) {
         printf("dhcp: state %u, lease renewed %u times\n", (unsigned)net.dhcp.state,
                (unsigned)net.dhcp.renewals);
+    }
+    if (net.dns.sent) {
+        printf("dns: %u queries sent, %u answered, %u failed, %u timed out, %u ignored, %u from the cache\n",
+               (unsigned)net.dns.sent, (unsigned)net.dns.answered, (unsigned)net.dns.failed,
+               (unsigned)net.dns.timeouts, (unsigned)net.dns.ignored, (unsigned)net.dns.cache_hits);
     }
     const struct net_stats *st = &net.stats;
     printf("stack: rx %u, tx %u, dropped %u, checksum errors %u, pings answered %u, "

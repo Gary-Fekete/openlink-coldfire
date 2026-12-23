@@ -7,6 +7,10 @@
  * none has answered after DHCP_FALLBACK_MS, the fixed address below is
  * used, and replaced if a server answers later.
  *
+ * Name look-up: as a demonstration, each time a DHCP lease is obtained the
+ * name DEMO_LOOKUP_NAME is looked up at the name server the DHCP server
+ * gave. The result is in g_main, for a debugger.
+ *
  * LEDs: 0 blinks once a second while the main loop runs, 1 shows the
  * Ethernet link, 2 toggles on every received frame, 3 toggles on every
  * transmitted frame.
@@ -24,6 +28,9 @@ static const mac_t MAC = {{0x02, 0xCF, 0x52, 0x23, 0x30, 0x01}};
 #define IP_GATEWAY  IP4(192, 168, 50, 1)
 #define DHCP_FALLBACK_MS    10000u
 
+/* Looked up after each DHCP lease; remove the definition to leave it out */
+#define DEMO_LOOKUP_NAME    "coldfire-test.lan"
+
 struct net g_net;
 
 /* Filled in by the fault handler in startup.S */
@@ -38,18 +45,43 @@ volatile struct {
     uint8_t fallback_armed;
     uint8_t fallback_in_use;    /* running on the fixed address */
     uint8_t dhcp_leases;        /* addresses obtained from a server so far */
+    uint8_t lookup_state;       /* the demo name look-up: see LOOKUP_ below */
+    uint32_t lookup_addr;       /* its result */
+    uint32_t lookup_ms;         /* how long the answer took */
 } g_main;
+
+enum { LOOKUP_NONE, LOOKUP_RUNNING, LOOKUP_ANSWERED, LOOKUP_NO_ADDRESS, LOOKUP_NOT_STARTED };
 
 static void fallback_arm(uint32_t now) {
     g_main.fallback_at_ms = now + DHCP_FALLBACK_MS;
     g_main.fallback_armed = 1;
 }
 
+#ifdef DEMO_LOOKUP_NAME
+static void on_lookup(struct net *n, const char *name, ip4_t addr, void *user) {
+    (void)name;
+    (void)user;
+    g_main.lookup_addr = addr;
+    g_main.lookup_ms = n->now_ms - g_main.lookup_ms;
+    g_main.lookup_state = addr != IP4_ANY ? LOOKUP_ANSWERED : LOOKUP_NO_ADDRESS;
+}
+#endif
+
 static void on_dhcp(struct net *n, int bound) {
     if (bound) {
         g_main.fallback_armed = 0;
         g_main.fallback_in_use = 0;
         g_main.dhcp_leases++;
+#ifdef DEMO_LOOKUP_NAME
+        if (g_main.lookup_state != LOOKUP_RUNNING) {
+            g_main.lookup_addr = 0;
+            g_main.lookup_ms = n->now_ms;
+            g_main.lookup_state = LOOKUP_RUNNING;
+            if (dns_resolve(n, DEMO_LOOKUP_NAME, on_lookup, 0) != 0) {
+                g_main.lookup_state = LOOKUP_NOT_STARTED;   /* no name server was given */
+            }
+        }
+#endif
     } else {
         fallback_arm(n->now_ms);    /* the lease is gone: wait again, then fall back */
     }

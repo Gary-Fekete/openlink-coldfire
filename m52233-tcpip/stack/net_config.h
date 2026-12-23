@@ -36,6 +36,31 @@
 #define NET_DHCP_HOSTNAME   "coldfire"
 #endif
 
+/* DNS resolver: look-ups that can be in progress at once (each uses a UDP
+ * socket while it runs), answers remembered, and the longest host name
+ * including its terminating zero */
+#ifndef NET_DNS_QUERIES
+#define NET_DNS_QUERIES     2
+#endif
+#ifndef NET_DNS_CACHE
+#define NET_DNS_CACHE       4
+#endif
+#ifndef NET_DNS_NAME_MAX
+#define NET_DNS_NAME_MAX    64
+#endif
+/* A query is sent NET_DNS_TRIES times, waiting NET_DNS_TIMEOUT_MS after
+ * the first and twice as long after each further one (1 + 2 + 4 = 7 s) */
+#ifndef NET_DNS_TRIES
+#define NET_DNS_TRIES       3
+#endif
+#ifndef NET_DNS_TIMEOUT_MS
+#define NET_DNS_TIMEOUT_MS  1000u
+#endif
+/* Answers are remembered for as long as the server allows, but no longer than this */
+#ifndef NET_DNS_TTL_MAX_S
+#define NET_DNS_TTL_MAX_S   3600u
+#endif
+
 /* TCP connections that can be open at once, and listening ports */
 #ifndef NET_TCP_SOCKETS
 #define NET_TCP_SOCKETS     4

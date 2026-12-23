@@ -11,7 +11,8 @@ HOST_CC ?= gcc
 HOST_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -g -O1 -Istack
 SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=undefined
 
-STACK_SRC = stack/net_core.c stack/arp.c stack/ipv4.c stack/udp.c stack/tcp.c stack/dhcp.c
+STACK_SRC = stack/net_core.c stack/arp.c stack/ipv4.c stack/udp.c stack/tcp.c stack/dhcp.c \
+            stack/dns.c
 STACK_HDR = stack/net.h stack/net_config.h
 
 BUILD = build
@@ -38,11 +39,16 @@ GDBSERVER ?= m68k-gdbserver
 
 all: test
 
-test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp
+test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp $(BUILD)/test_dns
 	./$(BUILD)/test_net
 	./$(BUILD)/test_tcp
 	./$(BUILD)/test_tcp_idle
 	./$(BUILD)/test_dhcp
+	./$(BUILD)/test_dns
+
+$(BUILD)/test_dns: tests/test_dns.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/test_dns.c $(STACK_SRC)
 
 $(BUILD)/test_dhcp: tests/test_dhcp.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
 	@mkdir -p $(BUILD)

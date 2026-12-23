@@ -247,6 +247,46 @@ struct dhcp_client {
     dhcp_event_fn event;
 };
 
+/* ------------------------------------------------------------------ */
+/* DNS resolver state                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The result of dns_resolve(): addr is the host's address, or IP4_ANY if
+ * the name does not exist, has no IPv4 address, or no usable answer came.
+ * name is the name as it was looked up (lower case, no trailing dot) and
+ * is valid only during the call. Starting another look-up from inside the
+ * callback is allowed.
+ */
+typedef void (*dns_result_fn)(struct net *n, const char *name, ip4_t addr, void *user);
+
+struct dns_query {
+    uint8_t active;
+    uint8_t tries;          /* transmissions so far */
+    uint16_t id;            /* must come back in the answer */
+    ip4_t server;
+    uint32_t retry_ms;      /* when to send again, or give up */
+    struct udp_sock *sock;  /* its own socket, on an unpredictable port */
+    dns_result_fn done;
+    void *user;
+    char name[NET_DNS_NAME_MAX];
+};
+
+struct dns_cache_entry {
+    ip4_t addr;             /* IP4_ANY = slot is free */
+    uint32_t expires_ms;
+    char name[NET_DNS_NAME_MAX];
+};
+
+struct dns_resolver {
+    ip4_t server;           /* set with dns_set_server(); IP4_ANY = use the one DHCP gave */
+    uint32_t seq;           /* stirred into query numbers and ports */
+    struct dns_query query[NET_DNS_QUERIES];
+    struct dns_cache_entry cache[NET_DNS_CACHE];
+    /* Counters */
+    uint32_t sent, answered, failed, timeouts, ignored, cache_hits;
+};
+
 struct net {
     /* Configuration */
     mac_t mac;
@@ -274,6 +314,7 @@ struct net {
     struct udp_sock udp[NET_UDP_SOCKETS];
 
     struct dhcp_client dhcp;
+    struct dns_resolver dns;
 
     struct tcp_listener tcp_listen[NET_TCP_LISTENERS];
     struct tcp_sock tcp[NET_TCP_SOCKETS];
@@ -438,6 +479,40 @@ void dhcp_stop(struct net *n);
 int dhcp_bound(const struct net *n);
 
 /* ------------------------------------------------------------------ */
+/* DNS resolver                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Look up the IPv4 address of a host name. The answer comes through the
+ * callback: at once (from inside this call) if the name is an address
+ * written out ("192.168.1.10") or the answer is remembered from an earlier
+ * look-up, otherwise when the name server answers or, after about seven
+ * seconds without an answer, with IP4_ANY.
+ *
+ * The name server is the one set with dns_set_server(), else the one the
+ * DHCP server gave. Each look-up in progress uses one UDP socket.
+ *
+ * Plain DNS has no authentication: whoever can see the query can forge
+ * the answer.
+ *
+ * @return 0 if the callback has been or will be called; -1 if the look-up
+ *         could not be started (the name is not a valid host name or is
+ *         too long, no name server is known, or NET_DNS_QUERIES look-ups
+ *         are already in progress or no UDP socket is free). The callback
+ *         is not called then.
+ */
+int dns_resolve(struct net *n, const char *name, dns_result_fn done, void *user);
+
+/* Use this name server (IP4_ANY: go back to the one from DHCP) */
+void dns_set_server(struct net *n, ip4_t server);
+
+/* The name server in use, or IP4_ANY if none is known */
+ip4_t dns_server(const struct net *n);
+
+/* Forget all remembered answers (done automatically when DHCP changes the address) */
+void dns_flush(struct net *n);
+
+/* ------------------------------------------------------------------ */
 /* TCP                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -505,6 +580,7 @@ void udp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *ip_hdr,
 void tcp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *seg, uint16_t len);
 void tcp_poll(struct net *n);
 void dhcp_poll(struct net *n);
+void dns_poll(struct net *n);
 /* As ip4_send() and udp_send(), with the source address given (DHCP sends
  * from 0.0.0.0 until it has a lease) */
 int ip4_send_from(struct net *n, ip4_t src, ip4_t dst, uint8_t proto, uint16_t payload_len);
