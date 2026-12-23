@@ -14,18 +14,25 @@ server answers. A DNS resolver followed; it is tested against dnsmasq on a
 virtual link and on the board, which looked a name up at the name server it
 had been given by DHCP. An HTTP server followed; it is tested with curl and
 Python clients on a virtual link and on the board, which serves a status
-page. An MQTT client came last. It is tested against a scripted broker,
+page. An MQTT client followed. It is tested against a scripted broker,
 and, over Linux's TCP and on the board, against a small test broker written
 for the purpose and against mosquitto.
+
+TLS 1.3, for HTTPS, was added on 2026-12-23, cryptography and all written
+for this stack. **Read the warning in the "TLS" section before using it.**
+On a PC it works with OpenSSL, curl and Python and its cryptography agrees
+with OpenSSL; on the board HTTPS was run the same day (`make firmware TLS=1`):
+a connection takes 3.3 s to set up, after which requests are served at about
+118 a second, and the board goes on answering ping while it calculates.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`, `mqtt.c`. Interface in `net.h`, sizes in `net_config.h` |
+| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`, `mqtt.c`, `tls.c` (TLS 1.3 server), `crypto.c` (its cryptography). Interface in `net.h`, sizes in `net_config.h` |
 | `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
-| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
+| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `crypto_tool.c` and `test_crypto.py` (the cryptography against OpenSSL), `interop_tls.py` (HTTPS against real clients); `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
 ## Building and testing
 
@@ -34,6 +41,10 @@ for the purpose and against mosquitto.
 | `make test` | Unit tests with address and undefined-behaviour sanitizers | gcc |
 | `make interop` | Runs the stack on a TAP device in a private network namespace and exercises it with `ping`, Python sockets and HTTP clients (curl, Python) | gcc, no root |
 | `make interop-dhcp` | The DHCP client and the DNS resolver against dnsmasq, the same way; about 80 s | gcc, dnsmasq, no root |
+| `make test-crypto` | Every piece of the cryptography against OpenSSL and Python | gcc, openssl |
+| `make interop-tls` | HTTPS against OpenSSL's `s_client`, curl and Python's `ssl`, including clients and records that must be refused; about half a minute | gcc, openssl, no root |
+| `make flash-bench` | A firmware that times the cryptography on the board and checks its answers (read `g_bench` with a debugger, after `monitor halt`) | the board |
+| `make tls-identity` | The board's TLS key and certificate (not for git), and `board-cert.pem` for the clients | openssl |
 | `make interop-mqtt` | The MQTT client against the test broker (and mosquitto, if installed), the same way; about a minute | gcc, no root |
 | `python3 tests/board_mqtt_test.py <address to listen on>` | Runs the test broker and checks what a board built with MQTT does | a board built with `MQTT_BROKER=...`, no root |
 | `python3 tests/board_test.py <address> [--idle]` | Ping, UDP and TCP echo, many clients, the error-reply limit and the web server against a real board | a board on the network, no root |
@@ -61,7 +72,8 @@ for the purpose and against mosquitto.
   of any length; see "HTTP server" below.
 - **MQTT client:** version 3.1.1, QoS 0 and 1, stays connected by itself;
   see "MQTT client" below. `NET_WITH_MQTT=0` leaves it out.
-- **Not there yet:** IPv6, TLS.
+- **TLS 1.3 server**, for HTTPS: see "TLS" below, and its warning.
+- **Not there yet:** IPv6, TLS for the MQTT client.
 
 All state is in one `struct net`; there is no dynamic memory. Headers are
 read and written byte by byte, so the code does not depend on byte order: it
@@ -154,7 +166,10 @@ http_start(&net, 80, handler);
   there are TCP sockets; further clients are kept waiting by TCP, not turned
   away).
 - **Limits:** a request, headers and body together, must fit in
-  `NET_HTTP_REQ_MAX` (512) bytes; longer ones get 431 or 413. Lines must end
+  `NET_HTTP_REQ_MAX` bytes; longer ones get 431 or 413. The stack's default
+  is 512, enough for curl and scripts; a browser's headers alone come to
+  about 750 bytes (measured: 512 answered such a request with 431), so the
+  firmware is built with 1024. Lines must end
   with CR LF. Other methods get 501, chunked request bodies 501, a
   malformed request 400.
 - **Clients that stall:** a request must be complete within 5 seconds (else
@@ -184,6 +199,68 @@ http_start(&net, 80, handler);
   like if a router forwards a port to the device.
 - **Not implemented:** keeping a connection for several requests, chunked
   bodies, compression, ranges, conditional requests, and TLS.
+
+## TLS
+
+> **Warning.** The TLS here, and all the cryptography under it, was written
+> by one author for this project and has been reviewed by nobody. It is
+> tested for correct results, not for resistance to attack. It keeps a
+> casual eavesdropper out. Do not rely on it against anyone who means it,
+> and do not reuse it elsewhere.
+
+```c
+static struct tls_server tls;
+static const struct tls_identity identity = { cert, cert_len, key, seed, seed_len };
+
+https_start(&net, &tls, 443, &identity, handler);   /* the handler of the web server */
+...
+net_poll(&net, now);
+tls_poll(&net, &tls);                               /* in the main loop */
+```
+
+- **What it speaks:** TLS 1.3 only, with one cipher suite
+  (TLS_CHACHA20_POLY1305_SHA256), one key exchange (X25519) and one
+  signature scheme (ECDSA with P-256 and SHA-256). Current browsers, curl
+  and OpenSSL all offer these.
+- **Identity:** a P-256 key and a self-signed certificate, made by
+  `tools/make_tls_identity.sh`. A client has to be given the certificate
+  (`curl --cacert board-cert.pem`, or imported into the browser) to be sure
+  it is talking to the board; without that it can only warn.
+- **One connection at a time** (`NET_TLS_CONNS`), about 3.4 kB of RAM. A
+  second client is turned away while one is connected.
+- **A connection takes seconds to set up** on the board (see the table),
+  so HTTPS connections are kept open for further requests, until none has
+  come for 15 seconds.
+- **The board stays responsive meanwhile:** the long calculations are done
+  a few milliseconds at a time from `tls_poll()`, and the key pair for the
+  next connection is made ahead of time while nothing else is going on.
+- **The ClientHello is read as a stream**, never stored: with today's
+  post-quantum key shares it is 1.5 kB and more, of which 32 bytes matter
+  here.
+- **Limits on what a client may send:** records of up to `NET_TLS_RX_MAX`
+  (1280) bytes; longer ones are refused with an alert.
+- **Random numbers:** the chip has no hardware random number generator
+  (only the MCF52235 has one). The generator is seeded with 32 random bytes
+  made on the PC and stored in the firmware, stirred with the timing of
+  network events. Someone who reads the flash gets the seed.
+- **Not implemented:** HelloRetryRequest (a client must send an X25519 key
+  share in its first message), session resumption, client certificates,
+  TLS 1.2 and older, and TLS for the stack's own outgoing connections
+  (the MQTT client is still unencrypted).
+
+Timed on the board (60 MHz, no cryptographic hardware), with every answer
+checked against the PC's:
+
+| Operation | Time |
+|---|---|
+| SHA-256 of 1000 bytes | 3.4 ms |
+| Encrypt and authenticate 1000 bytes (ChaCha20-Poly1305) | 7.0 ms |
+| X25519, once per connection plus once ahead of time | 585 ms |
+| ECDSA signature, once per connection | 2569 ms |
+
+The big-number arithmetic is portable C that builds each 32 x 32 bit
+product from four 16-bit multiplications. The chip's multiply-accumulate
+unit (EMAC) could do that in one instruction; that has not been tried.
 
 ## MQTT client
 
@@ -257,6 +334,9 @@ On the PC:
 | `make interop`, a client on another network | Ping answered (so the route works); the web connection reset |
 | `make test`, MQTT against a scripted broker (`test_mqtt`) | 0 failures; the log-in checked byte for byte; QoS 0 and 1 both ways; keep-alive; reconnection with growing pauses; 23 kinds of packet a broker may not send, each ending the connection; 150,000 damaged or random streams from the broker with no fault |
 | `make interop-mqtt`, over Linux's TCP against the test broker `tests/mqtt_broker.py` | Connects when the broker appears; logs in as configured; subscribes; publishes each second; 300 messages in a burst answered in order; a message too long skipped; back 1.0 s after the connection was cut and 3.0 s after the broker returned; last will published; wrong password refused and retried, right one accepted; broker found by name through dnsmasq |
+| `make test-crypto`: the cryptography against OpenSSL 4.1.1 and Python | 1,218 checks, 0 failures: SHA-256, HMAC and HKDF against Python; ChaCha20, Poly1305 and X25519 against OpenSSL; P-256 public keys against OpenSSL and, for values near the ends of the range, Python integers; every ECDSA signature accepted by OpenSSL, rejected with one bit changed, and equal to RFC 6979 done in Python; four test vectors from the RFCs |
+| `make interop-tls`: HTTPS against OpenSSL `s_client`, curl and Python `ssl` | Certificate verified by all three; pages, a 100 kB download, POST; 200 requests on one kept connection; the web password, asked and answered on one connection; a second client turned away while one is connected |
+| `make interop-tls`: what must be refused | TLS 1.2 client: "protocol version" alert; clients without ChaCha20-Poly1305, X25519 or ECDSA: "handshake failure"; plain HTTP or random bytes on the port: alert; 400 damaged ClientHellos: only alerts, silence or a normal answer; a changed byte in ciphertext or tag, and a replayed record: "bad record MAC"; an oversized record: "record overflow"; no sanitizer report throughout |
 | `make interop-mqtt`, against mosquitto 2.1.2 | Status messages arrive; the retained announcement is there; commands sent with QoS 0 and 1 are answered, also with QoS 1; mosquitto publishes the last will when the client dies |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
 | `make interop-dhcp`, DHCP against dnsmasq 2.93 | Address, mask, router, name server and lease taken as given; fallback address in use before the server started and gone afterwards; ping, UDP and TCP on the leased address; lease renewed after 60 s; no refusals in the server's log |
@@ -279,14 +359,22 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | `board_test.py --idle` on the leased address | All passed |
 | Lease renewal on the board | Renewed 4 times in 260 s (every 55 to 60 s, as the server asked); address kept throughout |
 | Name look-up on the board (dnsmasq as DHCP and name server on the cable; with the demonstration look-up the firmware had at the time, since removed) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
-| Web server on the board (`board_test.py`) | Status page (984 bytes) and HEAD correct; JSON status parses; LED switched on and off by POST; 15 refusals as they should be, among them a foreign `Host` and a cross-site POST (which left the LED alone); 200 requests in a row in 0.4 s; 12 clients at once all served (3 sockets) in 2.5 s; unfinished request answered with 408 after 5.0 s; still serving afterwards |
+| Web server on the board (`board_test.py`) | Status page (984 bytes) and HEAD correct; JSON status parses; LED switched on and off by POST; 15 refusals as they should be, among them a foreign `Host` and a cross-site POST (which left the LED alone); 200 requests in a row in 0.4 s; 12 clients at once all served (3 sockets) in 2.5 s on that day (on 2026-12-23 repeated runs served between 6 and 12 of the 12, see below); unfinished request answered with 408 after 5.0 s; still serving afterwards |
 | Web password on the board (`board_test.py --password ...`) | 401 without it, also for a POST (LED untouched); 200 with it; 401 for a wrong one; 429 for the right one straight after; 200 a second later; all other web checks pass with it |
 | MQTT on the board (built with `MQTT_BROKER=192.168.50.1`), `board_mqtt_test.py` with the test broker on the PC | Connected 3 s after the broker started; log-in, subscription, retained announcement and status as they should be; status every 10.0 s; LED switched four times by QoS 1 messages, each confirmed, the status and the web server agreeing; other payloads ignored; still answering after 101 commands in a burst; back 1.0 s after the connection was cut and 2.0 s after the broker returned |
 | MQTT on the board, against mosquitto 2.1.2 on the PC | Status through mosquitto; retained announcement `1`; LED switched four times with `mosquitto_pub`, status and web server agreeing; the whole of `board_test.py` passes while MQTT is connected; nothing objected to in mosquitto's log |
 | MQTT on the board with the PC's firewall closed | Four connection attempts in 40 s with no answer; the client kept retrying with growing pauses and the rest of the firmware ran normally |
+| Cryptography on the board (`make flash-bench`) | Every answer equal to the PC's (the chip is big-endian); timings in the "TLS" section; stack used from `main()`: X25519 1.1 kB, a signature 2.1 kB in one go (in the firmware both are done in small steps) |
+| HTTPS on the board (`make firmware TLS=1`, `board_tls_test.py`, 2026-12-23) | TLS 1.3 handshake with the certificate verified by Python and by curl: 3.3 s (3,244 ms on the board's clock); 100 pings during a handshake: none lost, average 4 ms, slowest 22 ms; 100 requests on one connection in 0.9 s; LED switched; cross-site POST and foreign `Host` refused; password over HTTPS (401, 401, 429, 200 on one connection); a second client turned away without disturbing the first; a TLS 1.2 client refused; a client without the certificate refuses the board; no plain HTTP port; a request with a browser's headers (734 bytes) answered; stack used 1,560 bytes of the 7,676 between the variables and the top of RAM |
+| Many clients in the same instant, on the board (2026-12-23) | Of 12 clients connecting at once, between 6 and 12 were served in nine runs; the others gave up after 5 s or were told 408. No wrong answer in any run, and the board served normally straight afterwards. Believed cause, reproduced on the PC build by dropping a quarter of the received frames but not confirmed on the board itself: the Ethernet driver has room for four received frames, a burst overflows it, and a Linux client whose request was lost repeats it only after 3 s. `board_test.py` now accepts 6 or more served and no wrong answers |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
-Not tested: MQTT with a password against mosquitto (the password test ran
+Not tested: HTTPS, like plain HTTP, in a real browser (requests were made
+with curl and Python, one of them carrying a browser's request headers; a
+browser also opens several connections at once, and the HTTPS firmware
+serves one at a time); HTTPS on the board for hours or under hostile input
+(that ran on the PC build); whether the cryptography really takes the same time for all secret
+values, on the PC or the board; MQTT with a password against mosquitto (the password test ran
 against the test broker), a broker on another network or on the internet,
 and on the board the keep-alive ping (its status messages keep the
 connection busy) and the last will (that needs the board to vanish); on the
@@ -340,13 +428,21 @@ What it does not protect against:
   The client only checks that a reply matches its own request (an
   unpredictable transaction number and its MAC address), which stops
   forgeries from outside the network segment, not from a machine on it.
-- **Anyone who can see the web traffic.** Nothing is encrypted, so the
-  password and the pages can be read by a machine on the path, and on a
-  shared network a neighbour can put itself on the path (see the first
-  point). The password keeps out the other devices on the network; it does
-  not keep out an eavesdropper. TLS is not there, and would be a tight fit
-  in 32 kB of RAM; if the device is ever to be reached from outside a
-  trusted network, put it behind something that does the encryption.
+- **Anyone who can see the web traffic, unless HTTPS is used.** Over plain
+  HTTP the password and the pages can be read by a machine on the path, and
+  on a shared network a neighbour can put itself on the path (see the first
+  point). The firmware can be built to serve HTTPS instead (`TLS=1`), which
+  encrypts both.
+- **The TLS is home-made.** See the warning in the "TLS" section: unreviewed
+  cryptography and protocol code, random numbers without a hardware source,
+  timing behaviour unmeasured. It raises the bar from "anyone who can
+  capture packets" to "someone prepared to attack the implementation"; it
+  is not what a bank would call encryption. If the device is ever to be
+  reached from outside a trusted network, put it behind something that
+  does TLS with established software.
+- **HTTPS is easy to keep busy.** Every connection attempt costs the board
+  seconds of calculating and there is one connection at a time, so a device
+  on the network that keeps connecting keeps everyone else out.
 - **A web server built without a password** is open to every device on
   its subnet.
 - **MQTT is as trustworthy as the broker and the network.** Nothing is
@@ -413,8 +509,22 @@ independent review.
   on every frame received or sent, 3 is switched from the web page.
 - **Polled, no interrupts.** Time comes from PIT0 read as a free-running
   counter.
-- **Size:** 27.1 kB of flash, 23.7 kB of the 32 kB RAM (with MQTT built
-  in: 33.8 kB and 24.8 kB) (three TCP
+- **HTTPS only if asked for at build time:** `make tls-identity` once, then
+  `make firmware TLS=1` (in `local.mk` if it is to stay). The web server is
+  then on port 443 with TLS and there is no plain port 80. The status shows
+  how deep the stack has been (`stack_used`), which is measured by filling
+  it with a pattern at start-up.
+- **Ethernet controller reset:** the driver waits a millisecond after
+  resetting the controller before touching it again. Without the wait the
+  HTTPS build took an illegal-instruction exception a few instructions
+  later on every start and never brought the link up, while the plain
+  build, with the same driver code laid out at other addresses, had always
+  worked. The wait cured it; why touching the controller during its reset
+  ends in that exception was not established.
+- **Size:** 28.0 kB of flash, 25.3 kB of the 32 kB RAM (with MQTT built
+  in: about 6 kB and 1 kB more; with HTTPS: 47.5 kB and 25.1 kB, leaving
+  7.6 kB for the call stack and anything else, of which 1.6 kB was seen in
+  use) (three TCP
   connections, three HTTP requests at once), plus 2 kB reserved for the
   stack. The build writes each function's stack frame size to
   `build/*.su`; the deepest path, a web request answered from inside the

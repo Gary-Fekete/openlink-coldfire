@@ -33,8 +33,65 @@
  */
 #include <string.h>
 #include "net.h"
+#if NET_WITH_TLS
+#include "tls.h"
+#endif
 
 enum { HC_FREE = 0, HC_REQUEST, HC_RESPOND, HC_CLOSING };
+
+/* ------------------------------------------------------------------ */
+/* The connection underneath: TCP, or TLS over TCP                     */
+/* ------------------------------------------------------------------ */
+
+static uint16_t hc_send(struct net *n, struct http_conn *c, const void *data, uint16_t len) {
+#if NET_WITH_TLS
+    if (c->tls) {
+        return tls_send(n, c->tls, data, len);
+    }
+#endif
+    return tcp_send(n, c->sock, data, len);
+}
+
+static uint16_t hc_recv(struct net *n, struct http_conn *c, void *buf, uint16_t max) {
+#if NET_WITH_TLS
+    if (c->tls) {
+        return tls_recv(n, c->tls, buf, max);
+    }
+#endif
+    return tcp_recv(n, c->sock, buf, max);
+}
+
+static ip4_t hc_peer(const struct http_conn *c) {
+#if NET_WITH_TLS
+    if (c->tls) {
+        return tls_peer(c->tls);
+    }
+#endif
+    return c->sock ? c->sock->rip : IP4_ANY;
+}
+
+/* Drop the connection at once and free the slot */
+static void hc_abort(struct net *n, struct http_conn *c) {
+    struct tcp_sock *sock = c->sock;
+    void *tls = c->tls;
+
+    c->state = HC_FREE;
+    c->sock = NULL;
+    c->tls = NULL;
+    c->body = NULL;
+    c->body_left = 0;
+#if NET_WITH_TLS
+    if (tls) {
+        tls_abort(n, tls);
+    }
+#else
+    (void)tls;
+#endif
+    if (sock) {
+        sock->user = NULL;
+        tcp_abort(n, sock);
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Text without printf                                                 */
@@ -230,15 +287,70 @@ static const char *reason(uint16_t status) {
 static void conn_free(struct http_conn *c) {
     c->state = HC_FREE;
     c->sock = NULL;
+    c->tls = NULL;
     c->body = NULL;
     c->body_left = 0;
 }
 
-/* Hand as much of the response to TCP as it will take */
+/* A fresh slot for a new connection, or NULL if all are busy */
+static struct http_conn *conn_new(struct net *n) {
+    for (int i = 0; i < NET_HTTP_CONNS; i++) {
+        struct http_conn *c = &n->http.conn[i];
+        if (c->state == HC_FREE) {
+            c->state = HC_REQUEST;
+            c->sock = NULL;
+            c->tls = NULL;
+            c->head_only = c->replied = c->challenge = 0;
+            c->can_keep = c->keep = c->reparse = 0;
+            c->req_len = c->req_used = 0;
+            c->head_len = c->head_sent = 0;
+            c->body = NULL;
+            c->body_left = 0;
+            c->started_ms = c->progress_ms = n->now_ms;
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* The response is with the transport: close, or get ready for the next request */
+static void http_done(struct net *n, struct http_conn *c) {
+    if (c->keep) {
+        /* what has arrived beyond this request is the start of the next */
+        uint16_t rest = (uint16_t)(c->req_len - c->req_used);
+        memmove(c->req, c->req + c->req_used, rest);
+        c->req_len = rest;
+        c->req_used = 0;
+        c->state = HC_REQUEST;
+        /* (c->replied stays set: whoever is answering this request, some
+         * way up the call stack, must still see that it has been answered) */
+        c->head_only = c->challenge = 0;
+        c->can_keep = c->keep = 0;
+        c->head_len = c->head_sent = 0;
+        c->body = NULL;
+        c->body_left = 0;
+        c->started_ms = c->progress_ms = n->now_ms;
+        c->reparse = rest != 0;         /* looked at from http_poll(), not from in here */
+        n->http.kept++;
+        return;
+    }
+    c->state = HC_CLOSING;
+#if NET_WITH_TLS
+    if (c->tls) {
+        if (tls_can_send(c->tls)) {
+            tls_close(n, c->tls);       /* says goodbye, then closes */
+            conn_free(c);
+        }
+        return;                         /* else: when the last record has gone out */
+    }
+#endif
+    tcp_close(n, c->sock);
+}
+
+/* Hand as much of the response to the transport as it will take */
 static void http_pump(struct net *n, struct http_conn *c) {
     while (c->head_sent < c->head_len) {
-        uint16_t took = tcp_send(n, c->sock, (const uint8_t *)c->head + c->head_sent,
-                                 (uint16_t)(c->head_len - c->head_sent));
+        uint16_t took = hc_send(n, c, c->head + c->head_sent, (uint16_t)(c->head_len - c->head_sent));
         if (took == 0) {
             return;
         }
@@ -246,16 +358,14 @@ static void http_pump(struct net *n, struct http_conn *c) {
     }
     while (c->body_left) {
         uint16_t chunk = c->body_left > 0x4000u ? 0x4000u : (uint16_t)c->body_left;
-        uint16_t took = tcp_send(n, c->sock, c->body, chunk);
+        uint16_t took = hc_send(n, c, c->body, chunk);
         if (took == 0) {
             return;
         }
         c->body += took;
         c->body_left -= took;
     }
-    /* Everything is with TCP: close once it has gone out */
-    c->state = HC_CLOSING;
-    tcp_close(n, c->sock);
+    http_done(n, c);
 }
 
 void http_reply(struct net *n, struct http_conn *c, uint16_t status, const char *type,
@@ -281,7 +391,11 @@ void http_reply(struct net *n, struct http_conn *c, uint16_t status, const char 
     if (c->challenge) {
         http_put(&t, "\r\nWWW-Authenticate: Basic realm=\"" NET_HTTP_REALM "\", charset=\"UTF-8\"");
     }
-    http_put(&t, "\r\nConnection: close\r\nCache-Control: no-store\r\n"
+    /* An HTTPS connection is kept for the next request if this one allows
+     * it: setting up another costs seconds. Plain ones are not. */
+    c->keep = (uint8_t)(c->tls != NULL && c->can_keep);
+    http_put(&t, c->keep ? "\r\nConnection: keep-alive" : "\r\nConnection: close");
+    http_put(&t, "\r\nCache-Control: no-store\r\n"
                  "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\r\n");
     if (t.truncated) {
         /* The content type was absurdly long: answer without one */
@@ -289,6 +403,7 @@ void http_reply(struct net *n, struct http_conn *c, uint16_t status, const char 
         http_put(&t, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"
                      "Connection: close\r\n\r\n");
         len = 0;
+        c->keep = 0;
     }
 
     c->head_len = t.len;
@@ -568,10 +683,25 @@ static int host_is_ours(const struct net *n, const char *host, uint16_t len) {
  * 1 if it is complete and *req is filled in, or the HTTP status of the
  * error it contains.
  */
+/* 1 if the len characters at s contain, without regard to case, the lower-case word */
+static int has_word(const char *s, uint16_t len, const char *word) {
+    uint16_t wl = 0;
+    while (word[wl]) {
+        wl++;
+    }
+    for (uint16_t i = 0; i + wl <= len; i++) {
+        if (is_word(s + i, wl, word)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int http_parse(struct net *n, struct http_conn *c, struct http_request *req) {
     int end = head_end(c);
     char *r = c->req;
 
+    c->can_keep = 0;
     if (end < 0) {
         /* No end of the headers yet. If the buffer is full there never will be. */
         return c->req_len >= NET_HTTP_REQ_MAX - 1 ? 431 : 0;
@@ -634,6 +764,7 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
     uint16_t host_at = 0, host_len = 0, origin_at = 0, origin_len = 0;
     uint16_t auth_at = 0, auth_len = 0;
     int have_host = 0, have_origin = 0, have_auth = 0;
+    int wants_close = memcmp(version + 5, "1.1", 3) != 0;   /* HTTP/1.0 closes unless told otherwise */
     uint16_t pos = (uint16_t)(line_end + 2);
     while (pos < (uint16_t)end + 2u) {
         uint16_t eol = pos;
@@ -698,9 +829,19 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
             have_auth = 1;
             auth_at = v;
             auth_len = (uint16_t)(vend - v);
+        } else if (is_word(r + pos, (uint16_t)(colon - pos), "connection")) {
+            if (has_word(r + v, (uint16_t)(vend - v), "close")) {
+                wants_close = 1;
+            }
         }
         pos = (uint16_t)(eol + 2);
     }
+
+    /* From here on it is known where this request ends, if it has no body:
+     * an answer given before the body is looked at (403, 401, 429) can
+     * then be followed by another request on the same connection */
+    c->can_keep = (uint8_t)(!wants_close && content_length == 0);
+    c->req_used = (uint16_t)(end + 4);
 
 #if NET_HTTP_CHECK_ORIGIN
     /* A browser always says which host it thinks it is talking to. If
@@ -711,10 +852,11 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
     /* A browser says which site's page makes a POST. It must be ours:
      * "http://" and then the very host it gave above. */
     if (have_origin && req->method == HTTP_POST) {
-        int same = have_host && origin_len == host_len + 7u &&
-                   same_text(r + origin_at, 7, "http://");
+        const char *scheme = c->tls ? "https://" : "http://";
+        uint16_t sl = c->tls ? 8 : 7;
+        int same = have_host && origin_len == host_len + sl && same_text(r + origin_at, sl, scheme);
         for (uint16_t i = 0; same && i < host_len; i++) {
-            same = lower(r[origin_at + 7 + i]) == lower(r[host_at + i]);
+            same = lower(r[origin_at + sl + i]) == lower(r[host_at + i]);
         }
         if (!same) {
             return 403;
@@ -727,7 +869,7 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
 
     /* ---- Password, if one is set ---- */
     if (n->http.password) {
-        int status = http_authorise(n, c->sock->rip, r + auth_at, auth_len);
+        int status = http_authorise(n, hc_peer(c), r + auth_at, auth_len);
         if (status != 0) {
             return status;
         }
@@ -736,11 +878,14 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
     /* ---- Body ---- */
     uint32_t body_at = (uint32_t)end + 4u;
     if (body_at + content_length > NET_HTTP_REQ_MAX - 1u) {
+        c->can_keep = 0;
         return 413;
     }
     if (c->req_len < body_at + content_length) {
         return 0;                       /* still arriving */
     }
+    c->can_keep = (uint8_t)!wants_close;
+    c->req_used = (uint16_t)(body_at + content_length);
 
     /* Split the target at '?' and end both parts with a zero */
     r[sp2] = '\0';
@@ -758,13 +903,12 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
     return 1;
 }
 
-/* More of the request has arrived */
-static void http_request_data(struct net *n, struct http_conn *c) {
+/* Look at what has arrived of the request, and answer it if it is complete */
+static void http_request(struct net *n, struct http_conn *c) {
     struct http_request req;
 
-    uint16_t room = (uint16_t)(NET_HTTP_REQ_MAX - 1 - c->req_len);
-    c->req_len = (uint16_t)(c->req_len + tcp_recv(n, c->sock, (uint8_t *)c->req + c->req_len, room));
-
+    c->reparse = 0;
+    c->replied = 0;                     /* this request has not been answered yet */
     int result = http_parse(n, c, &req);
     if (result == 0) {
         return;
@@ -778,9 +922,21 @@ static void http_request_data(struct net *n, struct http_conn *c) {
     if (n->http.handler) {
         n->http.handler(n, c, &req);
     }
-    if (!c->replied && c->state == HC_REQUEST) {
+    if (!c->replied) {
         http_error(n, c, 404);
     }
+}
+
+/* More of the request has arrived */
+static void http_request_data(struct net *n, struct http_conn *c) {
+    uint16_t room = (uint16_t)(NET_HTTP_REQ_MAX - 1 - c->req_len);
+    uint16_t got = hc_recv(n, c, c->req + c->req_len, room);
+
+    if (c->req_len == 0 && got) {
+        c->started_ms = n->now_ms;      /* a request has begun: its time limit runs from here */
+    }
+    c->req_len = (uint16_t)(c->req_len + got);
+    http_request(n, c);
 }
 
 static void http_event(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
@@ -796,29 +952,14 @@ static void http_event(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
             return;
         }
 #endif
-        c = NULL;
-        for (int i = 0; i < NET_HTTP_CONNS; i++) {
-            if (n->http.conn[i].state == HC_FREE) {
-                c = &n->http.conn[i];
-                break;
-            }
-        }
+        c = conn_new(n);
         if (!c) {
             n->http.refused++;
             s->user = NULL;
             tcp_abort(n, s);            /* busy: the client may try again */
             return;
         }
-        c->state = HC_REQUEST;
         c->sock = s;
-        c->head_only = 0;
-        c->replied = 0;
-        c->challenge = 0;
-        c->req_len = 0;
-        c->head_len = c->head_sent = 0;
-        c->body = NULL;
-        c->body_left = 0;
-        c->started_ms = c->progress_ms = n->now_ms;
         s->user = c;
         return;
     }
@@ -859,8 +1000,64 @@ static void http_event(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
     }
 }
 
+#if NET_WITH_TLS
+/* The same for a connection that came in over TLS */
+static void http_tls_event(struct net *n, struct tls_conn *t, enum tls_event ev) {
+    struct http_conn *c = t->user;
+
+    if (ev == TLS_EV_OPEN) {
+        c = conn_new(n);
+        if (!c) {
+            n->http.refused++;
+            tls_abort(n, t);
+            return;
+        }
+        c->tls = t;
+        t->user = c;
+        return;
+    }
+    if (!c || c->tls != t || c->state == HC_FREE) {
+        return;
+    }
+    switch (ev) {
+        case TLS_EV_DATA:
+            if (c->state == HC_REQUEST) {
+                http_request_data(n, c);
+            }
+            break;
+
+        case TLS_EV_SENT:
+            c->progress_ms = n->now_ms;
+            if (c->state == HC_RESPOND) {
+                http_pump(n, c);
+            } else if (c->state == HC_CLOSING) {
+                tls_close(n, t);
+                conn_free(c);
+            }
+            break;
+
+        case TLS_EV_CLOSED:
+            conn_free(c);
+            break;
+
+        default:
+            break;
+    }
+}
+
+int https_start(struct net *n, struct tls_server *s, uint16_t port, const struct tls_identity *id,
+                http_handler_fn handler) {
+    if (n->http.tls_running || tls_listen(n, s, port, id, http_tls_event) != 0) {
+        return -1;
+    }
+    n->http.tls_running = 1;
+    n->http.handler = handler;
+    return 0;
+}
+#endif /* NET_WITH_TLS */
+
 void http_poll(struct net *n) {
-    if (n->http.port == 0) {
+    if (n->http.port == 0 && !n->http.tls_running) {
         return;
     }
     /* An address that has not guessed for a good while starts afresh */
@@ -877,19 +1074,33 @@ void http_poll(struct net *n) {
         }
         uint32_t age = n->now_ms - c->started_ms;
 
-        if (c->state == HC_REQUEST && age >= NET_HTTP_REQUEST_TIMEOUT_MS) {
+        if (c->state == HC_REQUEST && c->reparse) {
+            /* the start of a further request came in with the last one */
+            http_request(n, c);
+#if NET_WITH_TLS
+        } else if (c->state == HC_REQUEST && c->tls && tls_rx_available(c->tls)) {
+            /* ... or is still waiting in the TLS layer */
+            http_request_data(n, c);
+#endif
+        } else if (c->state == HC_REQUEST && c->tls && c->req_len == 0) {
+            /* an HTTPS connection waiting for its next request: closed
+             * quietly when none has come for a while */
+            if (age >= NET_HTTP_KEEPALIVE_MS) {
+                c->keep = 0;
+                http_done(n, c);
+            }
+        } else if (c->state == HC_REQUEST && age >= NET_HTTP_REQUEST_TIMEOUT_MS) {
             /* The request did not come in time: say so and close */
             n->http.timeouts++;
+            c->replied = 0;
+            c->can_keep = 0;
             http_error(n, c, 408);
         } else if (age >= NET_HTTP_TOTAL_TIMEOUT_MS ||
                    (c->state != HC_REQUEST &&
                     n->now_ms - c->progress_ms >= NET_HTTP_SEND_TIMEOUT_MS)) {
             /* The client does not take the response: drop the connection */
-            struct tcp_sock *s = c->sock;
             n->http.timeouts++;
-            conn_free(c);
-            s->user = NULL;
-            tcp_abort(n, s);
+            hc_abort(n, c);
         }
     }
 }
@@ -919,13 +1130,12 @@ void http_stop(struct net *n) {
     tcp_unlisten(n, n->http.port);
     for (int i = 0; i < NET_HTTP_CONNS; i++) {
         struct http_conn *c = &n->http.conn[i];
-        if (c->state != HC_FREE) {
-            struct tcp_sock *s = c->sock;
-            conn_free(c);
-            s->user = NULL;
-            tcp_abort(n, s);
+        if (c->state != HC_FREE && c->sock) {
+            hc_abort(n, c);             /* (HTTPS connections are not affected) */
         }
     }
     n->http.port = 0;
-    n->http.handler = NULL;
+    if (!n->http.tls_running) {
+        n->http.handler = NULL;
+    }
 }

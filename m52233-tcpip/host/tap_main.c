@@ -12,7 +12,9 @@
  * the other, once there is an address, and prints the results. DNS_SERVER
  * sets the name server (otherwise the one from DHCP is used). GATEWAY sets
  * the router for a fixed address. HTTP_USER and HTTP_PASSWORD protect the
- * web server with a password. MQTT_BROKER (a name or an address) starts
+ * web server with a password. DROP_RX_PERCENT makes it lose that share of
+ * the frames it receives, as a board does whose receive buffers overflow in
+ * a burst. MQTT_BROKER (a name or an address) starts
  * the MQTT client, with MQTT_ID as its client id (default "tapdev") and
  * MQTT_USER, MQTT_PASSWORD to log in: it publishes ID/status once a second,
  * and what it receives on ID/cmd/echo it publishes on ID/echo (ID/cmd/echo1:
@@ -34,6 +36,7 @@
 #include <net/if.h>
 #include <linux/if_tun.h>
 #include "net.h"
+#include "tls.h"
 
 static int g_fd = -1;
 
@@ -193,6 +196,40 @@ static void mqtt_tick(struct net *n, uint32_t now) {
     }
 }
 
+/* ---- HTTPS: the web server's pages over TLS ---- */
+
+static struct tls_server g_tls;
+static struct tls_identity g_tls_id;
+static uint8_t g_tls_cert[2048], g_tls_key[32], g_tls_seed[32];
+
+static void tls_setup(struct net *n) {
+    FILE *f = fopen(getenv("TLS_CERT"), "rb");
+    const char *key = getenv("TLS_KEY");
+    FILE *r = fopen("/dev/urandom", "rb");
+
+    if (!f || !key || strlen(key) != 64 || !r || fread(g_tls_seed, 1, 32, r) != 32) {
+        fprintf(stderr, "tls: need TLS_CERT (a DER file) and TLS_KEY (64 hex digits)\n");
+        exit(1);
+    }
+    g_tls_id.cert_len = (uint16_t)fread(g_tls_cert, 1, sizeof(g_tls_cert), f);
+    fclose(f);
+    fclose(r);
+    for (int i = 0; i < 32; i++) {
+        unsigned v;
+        sscanf(key + 2 * i, "%2x", &v);
+        g_tls_key[i] = (uint8_t)v;
+    }
+    g_tls_id.cert = g_tls_cert;
+    g_tls_id.key = g_tls_key;
+    g_tls_id.seed = g_tls_seed;
+    g_tls_id.seed_len = 32;
+    if (https_start(n, &g_tls, 443, &g_tls_id, http_handler) != 0) {
+        fprintf(stderr, "tls: could not start (certificate of %u bytes; the limit is %u)\n",
+                (unsigned)g_tls_id.cert_len, (unsigned)NET_TLS_TX_MAX - 16);
+        exit(1);
+    }
+}
+
 static ip4_t parse_ip(const char *text) {
     struct in_addr a;
     if (inet_pton(AF_INET, text, &a) != 1) {
@@ -307,6 +344,8 @@ int main(int argc, char **argv) {
     }
     http_start(&net, 80, http_handler);
 
+    int drop_percent = getenv("DROP_RX_PERCENT") ? atoi(getenv("DROP_RX_PERCENT")) : 0;
+    unsigned dropped = 0;
     uint32_t start = now_ms();
     g_start_ms = start;
     net_poll(&net, start);
@@ -339,12 +378,20 @@ int main(int argc, char **argv) {
     if (getenv("MQTT_BROKER")) {
         mqtt_setup(&net);
     }
+    if (getenv("TLS_CERT")) {
+        tls_setup(&net);
+    }
 
     for (;;) {
         struct pollfd pfd = {g_fd, POLLIN, 0};
-        if (poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN)) {
+        /* do not sleep while TLS has calculating to do */
+        if (poll(&pfd, 1, tls_busy(&g_tls) ? 0 : 10) > 0 && (pfd.revents & POLLIN)) {
             uint8_t frame[2048];
             ssize_t len = read(g_fd, frame, sizeof(frame));
+            if (drop_percent && rand() % 100 < drop_percent) {
+                dropped++;
+                len = 0;
+            }
             if (len > 0 && len <= NET_FRAME_MAX) {
                 /* as the firmware does: the arrival time of every frame is entropy */
                 struct timespec ts;
@@ -355,6 +402,7 @@ int main(int argc, char **argv) {
         }
         uint32_t t = now_ms();
         net_poll(&net, t);
+        tls_poll(&net, &g_tls);
         mqtt_tick(&net, t);
         if (seconds > 0 && t - start >= (uint32_t)seconds * 1000u) {
             break;
@@ -365,12 +413,21 @@ int main(int argc, char **argv) {
         printf("dhcp: state %u, lease renewed %u times\n", (unsigned)net.dhcp.state,
                (unsigned)net.dhcp.renewals);
     }
+    if (drop_percent) {
+        printf("dropped %u received frames on purpose (%d%%)\n", dropped, drop_percent);
+    }
     printf("http: %u requests, %u refused as bad, %u timed out, %u turned away\n",
            (unsigned)net.http.requests, (unsigned)net.http.bad_requests, (unsigned)net.http.timeouts,
            (unsigned)net.http.refused);
     printf("http: %u forbidden, %u from outside the subnet, %u asked for a password, %u wrong passwords, "
-           "%u held off\n", (unsigned)net.http.forbidden, (unsigned)net.http.not_local,
-           (unsigned)net.http.unauthorized, (unsigned)net.http.wrong_password, (unsigned)net.http.held_off);
+           "%u held off, %u on a kept connection\n", (unsigned)net.http.forbidden, (unsigned)net.http.not_local,
+           (unsigned)net.http.unauthorized, (unsigned)net.http.wrong_password, (unsigned)net.http.held_off,
+           (unsigned)net.http.kept);
+    if (g_tls.port) {
+        printf("tls: %u handshakes, %u failed, %u timed out, %u bad records, %u refused, %u alerts received\n",
+               (unsigned)g_tls.handshakes, (unsigned)g_tls.failed, (unsigned)g_tls.timeouts,
+               (unsigned)g_tls.bad_records, (unsigned)g_tls.refused, (unsigned)g_tls.alerts_rx);
+    }
     if (net.mqtt.connects || net.mqtt.refused) {
         printf("mqtt: connected %u times, lost %u, refused %u, published %u, received %u, skipped %u, "
                "protocol errors %u\n", (unsigned)net.mqtt.connects, (unsigned)net.mqtt.disconnects,

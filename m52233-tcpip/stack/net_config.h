@@ -94,6 +94,17 @@
 #ifndef NET_HTTP_SCRATCH
 #define NET_HTTP_SCRATCH    512
 #endif
+/* Set to 0 to leave HTTPS (the web server over TLS, see tls.h) out of the
+ * web server: then no cryptography is linked in */
+#ifndef NET_WITH_TLS
+#define NET_WITH_TLS                1
+#endif
+/* An HTTPS connection is kept open for further requests (setting one up
+ * is expensive) until nothing has come for this long */
+#ifndef NET_HTTP_KEEPALIVE_MS
+#define NET_HTTP_KEEPALIVE_MS       15000u
+#endif
+
 /* Refuse requests a web browser was tricked into making (see http.c):
  * those whose Host header names neither this device's address nor
  * NET_DHCP_HOSTNAME, and POSTs that come from a page of another site.

@@ -14,7 +14,9 @@ MEMORY
 ENTRY(_start)
 
 _stack_top = ORIGIN(sram) + LENGTH(sram);
-_stack_size = 0x800;    /* 2 KB, checked against the end of .bss below */
+/* 2 KB unless the build asks for more (-Wl,--defsym=STACK_SIZE=...);
+ * checked against the end of .bss below */
+_stack_size = DEFINED(STACK_SIZE) ? STACK_SIZE : 0x800;
 
 SECTIONS
 {

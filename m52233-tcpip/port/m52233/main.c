@@ -9,6 +9,13 @@
  * one, anyone who can reach the board can read the status and switch the
  * LED. It serves only clients on the board's own subnet.
  *
+ * Built with TLS=1 (see the Makefile) the web server speaks HTTPS on port
+ * 443 instead of HTTP on port 80, with the stack's own TLS 1.3 (see the
+ * warning in stack/crypto.h) and the key and certificate made by
+ * tools/make_tls_identity.sh. One connection at a time, and setting one up
+ * takes a few seconds of calculating, during which the board goes on
+ * answering everything else.
+ *
  * Address: asked of a DHCP server when the Ethernet link comes up. If
  * none has answered after DHCP_FALLBACK_MS, the fixed address below is
  * used, and replaced if a server answers later.
@@ -31,6 +38,12 @@
 #include "board.h"
 #include "fec.h"
 #include "net.h"
+#if NET_WITH_TLS
+#include "tls.h"
+#include "tls_identity.h"       /* made by tools/make_tls_identity.sh; not in git */
+
+static struct tls_server g_tls;
+#endif
 
 static const mac_t MAC = {{0x02, 0xCF, 0x52, 0x23, 0x30, 0x01}};
 
@@ -54,7 +67,36 @@ volatile struct {
     uint8_t fallback_armed;
     uint8_t fallback_in_use;    /* running on the fixed address */
     uint8_t dhcp_leases;        /* addresses obtained from a server so far */
+    uint32_t stack_used;        /* the deepest the stack has been, in bytes */
+    uint32_t stack_room;        /* what there is for it */
 } g_main;
+
+/* How deep the stack gets is measured, not guessed: the unused part is
+ * filled with a pattern at start-up, and what is still there later was
+ * never used. */
+extern uint8_t _bss_end[], _stack_top[];
+#define STACK_PAINT 0xA5C35A3Cu
+
+static void stack_paint(void) {
+    volatile uint32_t mark;
+    uint32_t *p = (uint32_t *)(((uintptr_t)_bss_end + 3) & ~(uintptr_t)3);
+    uint32_t *end = (uint32_t *)((uintptr_t)&mark - 64);
+
+    g_main.stack_room = (uint32_t)((uintptr_t)_stack_top - (uintptr_t)p);
+    while (p < end) {
+        *p++ = STACK_PAINT;
+    }
+}
+
+static uint32_t stack_used(void) {
+    uint32_t *p = (uint32_t *)(((uintptr_t)_bss_end + 3) & ~(uintptr_t)3);
+
+    while (*p == STACK_PAINT) {
+        p++;
+    }
+    g_main.stack_used = (uint32_t)((uintptr_t)_stack_top - (uintptr_t)p);
+    return g_main.stack_used;
+}
 
 
 /* ------------------------------------------------------------------ */
@@ -114,7 +156,17 @@ static struct http_text build_status(struct net *n, char *buf, uint16_t size) {
 #else
     http_put(&t, "not built in");
 #endif
-    http_put(&t, "\",\n");
+    http_put(&t, "\",\n\"https\": \"");
+#if NET_WITH_TLS
+    http_put(&t, "TLS 1.3\",\n");
+    put_field(&t, "tls_handshakes", g_tls.handshakes, 0);
+    put_field(&t, "tls_failed", g_tls.failed, 0);
+    put_field(&t, "tls_last_handshake_ms", g_tls.handshake_ms, 0);
+#else
+    http_put(&t, "not built in\",\n");
+#endif
+    put_field(&t, "stack_used", stack_used(), 0);
+    put_field(&t, "stack_room", g_main.stack_room, 0);
     put_field(&t, "uptime_s", n->now_ms / 1000u, 0);
     put_field(&t, "frames_received", g_fec.rx_frames, 0);
     put_field(&t, "frames_sent", g_fec.tx_frames, 0);
@@ -299,11 +351,21 @@ static void tcp_echo(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
 
 int main(void) {
     board_init();
+    stack_paint();
 
     net_init(&g_net, &MAC, fec_send, 0);
     udp_bind(&g_net, 7, udp_echo, 0);
     tcp_listen(&g_net, 7, tcp_echo, 0);
+#if NET_WITH_TLS
+    {
+        static const struct tls_identity identity = {
+            TLS_CERT, sizeof(TLS_CERT), TLS_KEY, TLS_SEED, sizeof(TLS_SEED),
+        };
+        https_start(&g_net, &g_tls, 443, &identity, web_handler);
+    }
+#else
     http_start(&g_net, 80, web_handler);
+#endif
 #ifdef WEB_PASSWORD
     http_set_password(&g_net, WEB_USER, WEB_PASSWORD);
 #endif
@@ -322,6 +384,9 @@ int main(void) {
 
         fec_poll(&g_net, now);
         net_poll(&g_net, now);
+#if NET_WITH_TLS
+        tls_poll(&g_net, &g_tls);
+#endif
 
         /* The link came up: ask for an address (again; this may be another network) */
         if (g_fec.link && !link_was) {

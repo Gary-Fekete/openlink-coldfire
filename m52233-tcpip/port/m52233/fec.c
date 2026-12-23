@@ -184,6 +184,12 @@ void fec_init(const mac_t *mac) {
 
     /* Controller: reset, then program everything while it is disabled */
     FEC_ECR = ECR_RESET;
+    /* The reset takes a few clock cycles, and the controller must be left
+     * alone until it is over. Found the hard way: read or written at once,
+     * the processor took an exception a few instructions later, in a build
+     * whose code happened to be laid out differently from the one that had
+     * worked. A millisecond is thousands of times what is needed. */
+    board_delay_ms(1);
     for (uint32_t tries = 100000; (FEC_ECR & ECR_RESET) && tries; tries--) {
     }
 

@@ -5,6 +5,8 @@
 #                 in a private network namespace (no root needed)
 #   make interop-dhcp  the DHCP client against dnsmasq, the same way
 #   make interop-mqtt  the MQTT client against a broker, the same way
+#   make interop-tls   HTTPS against OpenSSL, curl and Python, the same way
+#   make test-crypto   the cryptography against OpenSSL (needs the openssl program)
 #   make firmware build the firmware for the board (needs m68k-elf-gcc)
 #   make flash    program it with OpenLink ColdFire's m68k-gdbserver
 
@@ -13,22 +15,25 @@ HOST_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -g -O1 -Istack
 SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=undefined
 
 STACK_SRC = stack/net_core.c stack/arp.c stack/ipv4.c stack/udp.c stack/tcp.c stack/dhcp.c \
-            stack/dns.c stack/http.c stack/mqtt.c
-STACK_HDR = stack/net.h stack/net_config.h
+            stack/dns.c stack/http.c stack/mqtt.c stack/tls.c stack/crypto.c
+STACK_HDR = stack/net.h stack/net_config.h stack/tls.h stack/crypto.h
 
 BUILD = build
 
-.PHONY: all test interop interop-dhcp interop-mqtt firmware flash clean
+.PHONY: all test test-crypto interop interop-dhcp interop-mqtt interop-tls firmware flash bench flash-bench tls-identity clean
 
 # ---- Firmware for the M52233DEMO ----
 CROSS = m68k-elf-
 FW_CC = $(CROSS)gcc
 FW_CPU = -mcpu=52235 -msoft-float
 # Three TCP connections: the stack's state has to fit in 32 KB of RAM
-# together with the Ethernet buffers
+# together with the Ethernet buffers. A web request may be 1024 bytes: a
+# browser's headers alone come to about 750 (the stack's default of 512 is
+# enough for curl and scripts, and was found too small for browsers).
 FW_CFLAGS = $(FW_CPU) -std=gnu11 -Os -g -Wall -Wextra -Wshadow \
             -ffunction-sections -fdata-sections -ffreestanding -fstack-usage \
-            -Istack -Iport/m52233 -DNET_TCP_SOCKETS=3 -DNET_TCP_IDLE_TIMEOUT_MS=60000u
+            -Istack -Iport/m52233 -DNET_TCP_SOCKETS=3 -DNET_TCP_IDLE_TIMEOUT_MS=60000u \
+            -DNET_HTTP_REQ_MAX=1024
 # No C library and no libgcc: for -mcpu=52235 the toolchain would link their
 # plain 68000 builds, which contain instructions ColdFire does not have
 FW_LDFLAGS = $(FW_CPU) -nostdlib -nostartfiles -T port/m52233/m52233.ld \
@@ -74,6 +79,30 @@ else
 FW_CFLAGS += -DNET_WITH_MQTT=0
 FW_MQTT_NOTE = MQTT: not built in (the firmware opens no connections)
 endif
+
+# HTTPS instead of HTTP:  make firmware TLS=1  (in local.mk if it is to stay),
+# after  make tls-identity  has made the board's key and certificate. The
+# web server then needs one request slot only (TLS serves one connection at
+# a time), which pays for a request buffer large enough for what browsers
+# send; and the stack gets more room, for the cryptography.
+ifeq ($(strip $(TLS)),1)
+ifeq ($(wildcard port/m52233/tls_identity.h),)
+$(error TLS=1 needs port/m52233/tls_identity.h: run  make tls-identity  first)
+endif
+FW_CFLAGS += -DNET_WITH_TLS=1 -DNET_HTTP_CONNS=1 -DNET_TLS_TX_MAX=640
+FW_LDFLAGS += -Wl,--defsym=STACK_SIZE=0xC00
+FW_TLS_NOTE = web server: HTTPS on port 443 (the stack's own TLS 1.3)
+FW_TLS_DEP = port/m52233/tls_identity.h
+else
+FW_CFLAGS += -DNET_WITH_TLS=0
+FW_TLS_NOTE = web server: plain HTTP on port 80 (build with TLS=1 for HTTPS)
+FW_TLS_DEP =
+endif
+
+# The board's TLS key and certificate (ADDR and NAME are what the
+# certificate is for; defaults: the fallback address, and "coldfire")
+tls-identity:
+	tools/make_tls_identity.sh $(ADDR) $(NAME)
 
 all: test
 
@@ -121,9 +150,22 @@ $(BUILD)/test_net: tests/test_net.c tests/test_util.h $(STACK_SRC) $(STACK_HDR)
 interop: $(BUILD)/tap_stack
 	unshare -Urn tests/interop.sh
 
+# The cryptography against OpenSSL and Python (needs the openssl program)
+CRYPTO_SRC = stack/crypto.c
+test-crypto: $(BUILD)/crypto_tool
+	python3 -I -B tests/test_crypto.py $(BUILD)/crypto_tool
+
+$(BUILD)/crypto_tool: tests/crypto_tool.c $(CRYPTO_SRC) stack/crypto.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/crypto_tool.c $(CRYPTO_SRC)
+
 # The MQTT client against a test broker (and mosquitto, if installed); about a minute
 interop-mqtt: $(BUILD)/tap_stack
 	unshare -Urn python3 -I -B tests/interop_mqtt.py
+
+# HTTPS (the stack's own TLS 1.3) against OpenSSL, curl and Python; about half a minute
+interop-tls: $(BUILD)/tap_stack
+	unshare -Urn python3 -I -B tests/interop_tls.py
 
 # The DHCP client against dnsmasq; takes about 80 seconds
 interop-dhcp: $(BUILD)/tap_stack
@@ -137,10 +179,11 @@ firmware: $(BUILD)/firmware.elf
 
 # FORCE: the password and broker come from the command line, which make
 # cannot see changing, so the firmware is built afresh every time
-$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld $(wildcard local.mk) FORCE
+$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld $(wildcard local.mk) $(FW_TLS_DEP) FORCE
 	@mkdir -p $(BUILD)
 	@$(FW_CC) $(FW_CFLAGS) -fno-builtin -fno-tree-loop-distribute-patterns \
 		$(FW_LDFLAGS) -o $@ port/m52233/startup.S $(FW_SRC)
+	@echo "$(FW_TLS_NOTE)"
 	@echo "$(FW_PASSWORD_NOTE)"
 	@echo "$(FW_MQTT_NOTE)"
 	$(CROSS)objcopy -O srec $@ $(BUILD)/firmware.s19
@@ -148,6 +191,22 @@ $(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52
 
 flash: $(BUILD)/firmware.elf
 	$(GDBSERVER) --program $(BUILD)/firmware.elf -v
+
+# A firmware without network that times the cryptography on the board and
+# checks its answers; the results are read with a debugger (see the source)
+bench: $(BUILD)/bench.elf
+
+$(BUILD)/bench.elf: port/m52233/bench_crypto.c port/m52233/bench_expect.h port/m52233/board.c port/m52233/board.h \
+		port/m52233/libc_min.c port/m52233/startup.S port/m52233/m52233.ld stack/crypto.c stack/crypto.h
+	@mkdir -p $(BUILD)
+	$(FW_CC) $(FW_CPU) -std=gnu11 -Os -g -Wall -Wextra -Wshadow -ffunction-sections -fdata-sections \
+		-ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -Istack -Iport/m52233 \
+		$(FW_CPU) -nostdlib -nostartfiles -T port/m52233/m52233.ld -Wl,--gc-sections \
+		-o $@ port/m52233/startup.S port/m52233/bench_crypto.c port/m52233/board.c port/m52233/libc_min.c stack/crypto.c
+	$(CROSS)size $@
+
+flash-bench: $(BUILD)/bench.elf
+	$(GDBSERVER) --program $(BUILD)/bench.elf -v
 
 FORCE:
 

@@ -312,7 +312,12 @@ struct http_conn {
     uint8_t head_only;      /* a HEAD request: send no body */
     uint8_t replied;
     uint8_t challenge;      /* the response asks for a password */
-    struct tcp_sock *sock;
+    uint8_t can_keep;       /* the request allows keeping the connection for the next one */
+    uint8_t keep;           /* ... and it is being kept */
+    uint8_t reparse;        /* more of a further request is already in the buffer */
+    uint16_t req_used;      /* length of the request being answered */
+    struct tcp_sock *sock;  /* plain HTTP: the TCP connection */
+    void *tls;              /* HTTPS: the TLS connection (struct tls_conn) */
     uint32_t started_ms;    /* when the connection opened */
     uint32_t progress_ms;   /* when the client last took some of the response */
     uint16_t req_len;       /* bytes of the request received so far */
@@ -350,6 +355,8 @@ struct http_server {
     uint32_t unauthorized;  /* requests without a password, asked for one */
     uint32_t wrong_password;
     uint32_t held_off;      /* requests refused unread while an address had to wait */
+    uint32_t kept;          /* requests answered on a connection kept from an earlier one */
+    uint8_t tls_running;    /* serving HTTPS as well */
 };
 
 /* Text put together piece by piece in a fixed buffer, for platforms with
