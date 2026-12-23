@@ -439,3 +439,57 @@ needs an address on the fallback subnet, for example 192.168.50.1/24.
 
 Variables worth reading with GDB while it runs: `g_board`, `g_fec`,
 `g_main`, `g_net.stats`, and after a crash `g_fault_frame` and `g_fault_pc`.
+
+## Bringing the board up from a PC
+
+For a board connected by a cable straight to a spare Ethernet port of a
+Linux PC with NetworkManager. `PORT` stands for that port's name (`ip -br
+link` lists them), `PASSWORD` for the web password the firmware was built
+with. None of this needs root.
+
+1. **Plug in and power up.** Connect the cable, then power the board.
+2. **Give the PC's port an address on the board's fallback subnet.** With
+   `save no` the setting is gone at the next reboot; leave that out to keep
+   it.
+
+   ```
+   nmcli connection add save no type ethernet ifname PORT con-name coldfire-board \
+     ipv4.method manual ipv4.addresses 192.168.50.1/24 ipv4.never-default yes ipv6.method disabled
+   nmcli connection up coldfire-board
+   ```
+
+3. **Check the address is there.** `ip -br -4 addr show PORT` should show
+   `192.168.50.1/24`.
+4. **Wait about 15 seconds, then ping the board.** It asks for an address by
+   DHCP first and falls back to 192.168.50.2 when nobody answers.
+
+   ```
+   ping -c 3 192.168.50.2
+   ```
+
+5. **Open the status page:** `http://192.168.50.2/` in a browser, user
+   `admin`. From a terminal:
+
+   ```
+   curl -u admin:PASSWORD http://192.168.50.2/api/status
+   ```
+
+6. **Optionally run the board test** (about 20 seconds; it ends with
+   `RESULT: all passed`):
+
+   ```
+   WEB_PASSWORD=PASSWORD python3 tests/board_test.py 192.168.50.2
+   ```
+
+When done, `nmcli connection delete coldfire-board` removes the address
+again.
+
+- **No ping reply:** wait a few seconds more. When the board is reset the
+  link drops, NetworkManager takes the port's address away for a moment, and
+  both come back by themselves.
+- **A firewall on the PC** does not get in the way of any of the above,
+  which are all connections from the PC to the board. It does matter when
+  the board has to reach the PC: a DHCP or DNS server (UDP 67 and 53) or an
+  MQTT broker (TCP 1883) running there needs those ports let in on that
+  network port.
+
