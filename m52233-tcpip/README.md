@@ -227,7 +227,7 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | DHCP server (dnsmasq 2.93, two-minute leases) started on the PC while the board was on its fixed address | Board took 192.168.50.123 within 16 s and stopped answering on the fixed address; the server recorded its MAC and the host name "coldfire" |
 | `board_test.py --idle` on the leased address | All passed |
 | Lease renewal on the board | Renewed 4 times in 260 s (every 55 to 60 s, as the server asked); address kept throughout |
-| Name look-up on the board (dnsmasq as DHCP and name server on the cable) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
+| Name look-up on the board (dnsmasq as DHCP and name server on the cable; with the demonstration look-up the firmware had at the time, since removed) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
 | Web server on the board (`board_test.py`) | Status page (984 bytes) and HEAD correct; JSON status parses; LED switched on and off by POST; 15 refusals as they should be, among them a foreign `Host` and a cross-site POST (which left the LED alone); 200 requests in a row in 0.4 s; 12 clients at once all served (3 sockets) in 2.5 s; unfinished request answered with 408 after 5.0 s; still serving afterwards |
 | Web password on the board (`board_test.py --password ...`) | 401 without it, also for a POST (LED untouched); 200 with it; 401 for a wrong one; 429 for the right one straight after; 200 a second later; all other web checks pass with it |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
@@ -322,9 +322,11 @@ independent review.
   and keeps asking; a lease, when it comes, replaces that. MAC
   02:CF:52:23:30:01. All in `port/m52233/main.c`. `g_main` and `g_net.dhcp`
   show the state in a debugger.
-- **Name look-up:** as a demonstration, after each DHCP lease the firmware
-  looks up `coldfire-test.lan` (`DEMO_LOOKUP_NAME`; remove the definition to
-  leave it out) and stores the result in `g_main`.
+- **Nothing sent unasked:** beyond what an address needs (DHCP, ARP) the
+  firmware sends nothing of its own accord. It looks no names up and opens
+  no connections; the DNS resolver is in the stack for applications to use.
+  (An earlier version looked a name up after each DHCP lease, as a
+  demonstration; that was taken out.)
 - **Services:** ping, UDP echo on port 7, TCP echo on port 7, and a web
   server on port 80: a status page at `/` that refreshes itself, the same
   figures as JSON at `/api/status`, and `POST /api/led` with `on=0` or
@@ -338,7 +340,7 @@ independent review.
   on every frame received or sent, 3 is switched from the web page.
 - **Polled, no interrupts.** Time comes from PIT0 read as a free-running
   counter.
-- **Size:** 29.2 kB of flash, 23.7 kB of the 32 kB RAM (three TCP
+- **Size:** 27.0 kB of flash, 23.7 kB of the 32 kB RAM (three TCP
   connections, three HTTP requests at once), plus 2 kB reserved for the
   stack. The build writes each function's stack frame size to
   `build/*.su`; the deepest path, a web request answered from inside the
