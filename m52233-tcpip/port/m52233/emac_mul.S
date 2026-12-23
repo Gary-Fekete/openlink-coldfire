@@ -37,7 +37,7 @@
  * are no branches at all.
  *
  * Checked against the C versions with random and extreme numbers on the
- * chip itself: "make flash-bench" (port/m52233/emac_check.c does the
+ * chip itself: "make flash-bench" (port/m52233/asm_check.c does the
  * comparing). It cannot be checked under QEMU: qemu-m68k 11.2 computes other
  * products for the same instructions (it takes the operands as signed in
  * the mode the manual and the chip call unsigned).

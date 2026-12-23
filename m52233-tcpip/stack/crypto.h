@@ -174,15 +174,33 @@ int ecdsa_p256_sign(const uint8_t d[32], const uint8_t hash[32], uint8_t r[32], 
  * The inner routines of the public-key calculations: a 256 x 256 bit
  * product, r += a * v, and a Montgomery reduction (see crypto.c for what
  * each computes). Limbs are 32 bits, least significant first. With
- * CRYPTO_ASM_MUL=1 the port supplies them; the _c versions are the
+ * CRYPTO_ASM=1 the port supplies them; the _c versions are the
  * portable ones and are always there to compare against.
  */
-#ifndef CRYPTO_ASM_MUL
-#define CRYPTO_ASM_MUL 0
+#ifndef CRYPTO_ASM
+#define CRYPTO_ASM 0
 #endif
 void crypto_mul256(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]);
 uint32_t crypto_addmul256(uint32_t r[8], const uint32_t a[8], uint32_t v);
 uint32_t crypto_redc256(uint32_t r[8], const uint32_t t[16], const uint32_t m[8], uint32_t m0inv);
+/* Additions and subtractions of 256-bit numbers, replaceable in the same
+ * way: r = a + b and r = a - b (returning the carry or borrow; r may be a
+ * or b); r += v and r -= v for one limb v; "top:r is below 2m: subtract m
+ * if it is not below m" (top is 0 or 1); and "r += m if yes is 1". None
+ * of them may take a time that depends on the numbers. */
+uint32_t crypto_add256(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]);
+uint32_t crypto_sub256(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]);
+uint32_t crypto_addsmall256(uint32_t r[8], uint32_t v);
+uint32_t crypto_subsmall256(uint32_t r[8], uint32_t v);
+void crypto_modfix256(uint32_t r[8], uint32_t top, const uint32_t m[8]);
+void crypto_addif256(uint32_t r[8], const uint32_t m[8], uint32_t yes);
+uint32_t crypto_add256_c(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]);
+uint32_t crypto_sub256_c(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]);
+uint32_t crypto_addsmall256_c(uint32_t r[8], uint32_t v);
+uint32_t crypto_subsmall256_c(uint32_t r[8], uint32_t v);
+void crypto_modfix256_c(uint32_t r[8], uint32_t top, const uint32_t m[8]);
+void crypto_addif256_c(uint32_t r[8], const uint32_t m[8], uint32_t yes);
+
 void crypto_mul256_c(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]);
 uint32_t crypto_addmul256_c(uint32_t r[8], const uint32_t a[8], uint32_t v);
 uint32_t crypto_redc256_c(uint32_t r[8], const uint32_t t[16], const uint32_t m[8], uint32_t m0inv);

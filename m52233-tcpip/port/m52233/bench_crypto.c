@@ -12,7 +12,7 @@
 #include "board.h"
 #include "crypto.h"
 #include "bench_expect.h"
-#include "emac_check.h"
+#include "asm_check.h"
 
 /* A 32-bit timer, so that operations of several seconds can be timed
  * (the millisecond clock of board.c must be read every two seconds) */
@@ -37,20 +37,24 @@ volatile struct {
     uint32_t stack_ecdsa;
     uint32_t stack_aead;
     uint32_t stack_free;        /* room there was for the stack in this build */
-    uint32_t emac;              /* 1 if this build uses the EMAC routines */
+    uint32_t emac;              /* 1 if this build uses the assembly routines */
     uint32_t us10_mul256;       /* tenths of a microsecond: one 256-bit product */
     uint32_t us10_redc256;      /* one Montgomery reduction */
     uint32_t us10_addmul256;    /* one r += a * v */
     uint32_t us10_mul256_c;     /* the same three, in C */
     uint32_t us10_redc256_c;
     uint32_t us10_addmul256_c;
+    uint32_t us10_add256;       /* one r = a + b */
+    uint32_t us10_modfix256;    /* one "subtract m if not below m" */
+    uint32_t us10_add256_c;
+    uint32_t us10_modfix256_c;
     uint32_t probe[13];         /* what single EMAC instructions did (see emac_probe) */
-    struct emac_check_result check;     /* EMAC against C, number for number */
+    struct asm_check_result check;      /* assembly against C, number for number */
 } g_bench;
 
 static uint8_t g_buf[1000], g_out[1016];
 
-#if CRYPTO_ASM_MUL
+#if CRYPTO_ASM
 /*
  * What the EMAC really does, instruction by instruction, in unsigned
  * integer mode, with x = FFFF0003 and y = FFFE0005:
@@ -215,11 +219,15 @@ int main(void) {
         TIME_200(g_bench.us10_mul256_c, crypto_mul256_c(t, a, b));
         TIME_200(g_bench.us10_redc256_c, crypto_redc256_c(r, t, m, 0xee00bc4f));
         TIME_200(g_bench.us10_addmul256_c, crypto_addmul256_c(r, a, 38));
+        TIME_200(g_bench.us10_add256, crypto_add256(r, a, b));
+        TIME_200(g_bench.us10_modfix256, crypto_modfix256(r, 0, m));
+        TIME_200(g_bench.us10_add256_c, crypto_add256_c(r, a, b));
+        TIME_200(g_bench.us10_modfix256_c, crypto_modfix256_c(r, 0, m));
     }
-#if CRYPTO_ASM_MUL
+#if CRYPTO_ASM
     g_bench.emac = 1;
     emac_probe(0xFFFF0003, 0xFFFE0005, g_bench.probe);
-    if (emac_check(20000, 0x2545F491, (struct emac_check_result *)&g_bench.check) != 0) {
+    if (asm_check(20000, 0x2545F491, (struct asm_check_result *)&g_bench.check) != 0) {
         g_bench.wrong |= 64;
     }
 #endif

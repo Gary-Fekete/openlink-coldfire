@@ -436,8 +436,9 @@ static void bn_mul(uint32_t *r, const uint32_t *a, int na, const uint32_t *b, in
  * The three routines in which nearly all the time of the public-key
  * calculations is spent. These are the portable versions; a port whose
  * processor has something better than 16 x 16 multiplications in C can
- * supply crypto_mul256(), crypto_redc256() and crypto_addmul256() itself
- * (CRYPTO_ASM_MUL=1: the M52233 port does, with the EMAC unit). The C
+ * supply crypto_mul256(), crypto_redc256() and crypto_addmul256() itself,
+ * and the additions and subtractions below them (CRYPTO_ASM=1: the M52233
+ * port does, with the EMAC unit and the processor's carry flag). The C
  * versions are always compiled, under the _c names, so that a port can
  * check its own against them.
  */
@@ -488,7 +489,56 @@ uint32_t crypto_redc256_c(uint32_t r[8], const uint32_t t_in[16], const uint32_t
     return t[16];
 }
 
-#if !CRYPTO_ASM_MUL
+/* The additions and subtractions that go with them */
+uint32_t crypto_add256_c(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    return bn_add(r, a, b, 8);
+}
+
+uint32_t crypto_sub256_c(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    return bn_sub(r, a, b, 8);
+}
+
+uint32_t crypto_addsmall256_c(uint32_t r[8], uint32_t v) {
+    return bn_add_small(r, v, 8);
+}
+
+uint32_t crypto_subsmall256_c(uint32_t r[8], uint32_t v) {
+    return bn_sub_small(r, v, 8);
+}
+
+/* top:r is below 2m: subtract m once if it is not below m */
+void crypto_modfix256_c(uint32_t r[8], uint32_t top, const uint32_t m[8]) {
+    uint32_t d[8];
+    uint32_t borrow = bn_sub(d, r, m, 8);
+    bn_select(r, d, r, top | (1u - borrow), 8);
+}
+
+/* r += m if yes is 1 */
+void crypto_addif256_c(uint32_t r[8], const uint32_t m[8], uint32_t yes) {
+    uint32_t t[8];
+    bn_add(t, r, m, 8);
+    bn_select(r, t, r, yes, 8);
+}
+
+#if !CRYPTO_ASM
+uint32_t crypto_add256(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    return crypto_add256_c(r, a, b);
+}
+uint32_t crypto_sub256(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    return crypto_sub256_c(r, a, b);
+}
+uint32_t crypto_addsmall256(uint32_t r[8], uint32_t v) {
+    return crypto_addsmall256_c(r, v);
+}
+uint32_t crypto_subsmall256(uint32_t r[8], uint32_t v) {
+    return crypto_subsmall256_c(r, v);
+}
+void crypto_modfix256(uint32_t r[8], uint32_t top, const uint32_t m[8]) {
+    crypto_modfix256_c(r, top, m);
+}
+void crypto_addif256(uint32_t r[8], const uint32_t m[8], uint32_t yes) {
+    crypto_addif256_c(r, m, yes);
+}
 void crypto_mul256(uint32_t r[16], const uint32_t a[8], const uint32_t b[8]) {
     crypto_mul256_c(r, a, b);
 }
@@ -662,22 +712,22 @@ int aead_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad
  * 2^256 = 38 (mod p), so whatever overflows is folded back in times 38. */
 
 static void fe_add(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
-    uint32_t c = bn_add(r, a, b, 8);
-    c = bn_add_small(r, c * 38, 8);
-    bn_add_small(r, c * 38, 8);
+    uint32_t c = crypto_add256(r, a, b);
+    c = crypto_addsmall256(r, c * 38);
+    crypto_addsmall256(r, c * 38);
 }
 
 static void fe_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
-    uint32_t c = bn_sub(r, a, b, 8);
-    c = bn_sub_small(r, c * 38, 8);
-    bn_sub_small(r, c * 38, 8);
+    uint32_t c = crypto_sub256(r, a, b);
+    c = crypto_subsmall256(r, c * 38);
+    crypto_subsmall256(r, c * 38);
 }
 
 static void fe_fold(uint32_t r[8], const uint32_t *high, uint32_t extra) {
     /* r += 38 * (high[0..7] + extra * 2^256), with carries folded in */
     uint32_t c = crypto_addmul256(r, high, 38);
-    c = bn_add_small(r, (c + extra * 38) * 38, 8);
-    bn_add_small(r, c * 38, 8);
+    c = crypto_addsmall256(r, (c + extra * 38) * 38);
+    crypto_addsmall256(r, c * 38);
 }
 
 static void fe_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
@@ -693,8 +743,8 @@ static void fe_mul_small(uint32_t r[8], const uint32_t a[8], uint32_t v) {
     memset(t, 0, sizeof(t));
     uint32_t c = crypto_addmul256(t, a, v);
     memcpy(r, t, sizeof(t));
-    c = bn_add_small(r, c * 38, 8);     /* c < v, so c * 38 fits for v < 2^26 */
-    bn_add_small(r, c * 38, 8);
+    c = crypto_addsmall256(r, c * 38);  /* c < v, so c * 38 fits for v < 2^26 */
+    crypto_addsmall256(r, c * 38);
 }
 
 /* Swap a and b if swap is 1, without branching */
@@ -864,30 +914,25 @@ static const uint32_t P256_GY[8] = {0x37bf51f5, 0xcbb64068, 0x6b315ece, 0x2bce33
 
 /* r = a + b mod m, for a and b below m */
 static void mod_add(uint32_t r[8], const uint32_t a[8], const uint32_t b[8], const uint32_t *m) {
-    uint32_t t[8];
-    uint32_t carry = bn_add(r, a, b, 8);
-    uint32_t borrow = bn_sub(t, r, m, 8);
-    bn_select(r, t, r, carry | (1u - borrow), 8);
+    uint32_t carry = crypto_add256(r, a, b);
+    crypto_modfix256(r, carry, m);
 }
 
 /* r = a - b mod m, for a and b below m */
 static void mod_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8], const uint32_t *m) {
-    uint32_t t[8];
-    uint32_t borrow = bn_sub(r, a, b, 8);
-    bn_add(t, r, m, 8);
-    bn_select(r, t, r, borrow, 8);
+    uint32_t borrow = crypto_sub256(r, a, b);
+    crypto_addif256(r, m, borrow);
 }
 
 /* r = a * b / 2^256 mod m (Montgomery multiplication), for a and b below m */
 static void mont_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8],
                      const struct modulus *mod) {
-    uint32_t t[16], u[8], d[8];
+    uint32_t t[16];
 
-    crypto_mul256(t, a, b);
-    uint32_t top = crypto_redc256(u, t, mod->m, mod->m0inv);
+    crypto_mul256(t, a, b);     /* a and b are done with here, so r may be either */
+    uint32_t top = crypto_redc256(r, t, mod->m, mod->m0inv);
     /* the result is below 2m: subtract m once if it is not below m */
-    uint32_t borrow = bn_sub(d, u, mod->m, 8);
-    bn_select(r, d, u, top | (1u - borrow), 8);
+    crypto_modfix256(r, top, mod->m);
 }
 
 static void modulus_init(struct modulus *mod, const uint32_t *m) {

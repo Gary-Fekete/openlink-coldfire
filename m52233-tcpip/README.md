@@ -22,8 +22,9 @@ TLS 1.3, for HTTPS, was added on 2026-12-23, cryptography and all written
 for this stack. **Read the warning in the "TLS" section before using it.**
 On a PC it works with OpenSSL, curl and Python and its cryptography agrees
 with OpenSSL; on the board HTTPS was run the same day (`make firmware TLS=1`):
-a connection takes 0.6 s to set up (3.3 s before the big-number arithmetic
-was moved to the chip's EMAC unit), after which requests are served at about
+a connection takes 0.45 s to set up (3.3 s before the big-number arithmetic
+was written in assembly for the chip, its EMAC unit doing the multiplying),
+after which requests are served at about
 118 a second, and the board goes on answering ping while it calculates.
 
 ## Layout
@@ -31,7 +32,7 @@ was moved to the chip's EMAC unit), after which requests are served at about
 | Path | Contents |
 |---|---|
 | `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`, `mqtt.c`, `tls.c` (TLS 1.3 server), `crypto.c` (its cryptography). Interface in `net.h`, sizes in `net_config.h` |
-| `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo); `emac_mul.S` (big-number multiplication with the EMAC unit), `emac_check.c` (compares it with the C version), `bench_crypto.c` (benchmark firmware) |
+| `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo); `emac_mul.S` (big-number multiplication with the EMAC unit), `bn_addsub.S` (addition and subtraction with the carry flag), `asm_check.c` (compares both with the C versions), `bench_crypto.c` (benchmark firmware) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
 | `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `crypto_tool.c` and `test_crypto.py` (the cryptography against OpenSSL), `interop_tls.py` (HTTPS against real clients); `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
@@ -252,17 +253,19 @@ tls_poll(&net, &tls);                               /* in the main loop */
 Timed on the board (60 MHz, no cryptographic hardware), with every answer
 checked against the PC's:
 
-| Operation | In C | With the EMAC |
-|---|---|---|
-| SHA-256 of 1000 bytes | 3.4 ms | (not affected) |
-| Encrypt and authenticate 1000 bytes (ChaCha20-Poly1305) | 7.0 ms | (not affected) |
-| A 256 x 256 bit product | 159 µs | 15.4 µs |
-| A Montgomery reduction | 175 µs | 20.5 µs |
-| X25519, once per connection plus once ahead of time | 585 ms | 123 ms |
-| ECDSA signature, once per connection | 2569 ms | 380 ms |
-| A whole TLS handshake, on the board's clock | 3,244 ms | 569 ms |
+| Operation | In C | Multiplication with the EMAC | Addition and subtraction in assembly as well |
+|---|---|---|---|
+| SHA-256 of 1000 bytes | 3.4 ms | (not affected) | (not affected) |
+| Encrypt and authenticate 1000 bytes (ChaCha20-Poly1305) | 7.0 ms | (not affected) | (not affected) |
+| A 256 x 256 bit product | 159 µs | 15.4 µs | 15.4 µs |
+| A Montgomery reduction | 175 µs | 20.5 µs | 20.5 µs |
+| A 256-bit addition | 5.2 µs | 5.2 µs | 1.8 µs |
+| "Subtract the modulus if not below it" | 10.1 µs | 10.1 µs | 3.0 µs |
+| X25519, once per connection plus once ahead of time | 585 ms | 123 ms | 104 ms |
+| ECDSA signature, once per connection | 2569 ms | 380 ms | 270 ms |
+| A whole TLS handshake, on the board's clock | 3,244 ms | 569 ms | 450 ms |
 
-### The EMAC unit
+### The assembly routines: the EMAC unit and the carry flag
 
 The ColdFire has no instruction for the 64-bit product of two 32-bit
 numbers, so the portable C builds each one from four 16 x 16 bit
@@ -271,14 +274,25 @@ unit (EMAC) multiplies two 16-bit halves of two registers and adds the
 product to a 48-bit accumulator in one clock cycle. `port/m52233/emac_mul.S`
 uses it for the three routines in which the public-key calculations spend
 nearly all their time: the 256-bit product, the Montgomery reduction, and
-"add a number times a limb". The firmware is built with them unless
-`EMAC=0` is given; a build for another processor uses the C versions in
-`stack/crypto.c`, which compute exactly the same.
+"add a number times a limb".
+
+The additions and subtractions around them are in assembly too
+(`port/m52233/bn_addsub.S`): in C the carry from one limb to the next has
+to be found by comparisons, and the processor has it in a flag that its
+ADDX and SUBX instructions use and set. Six routines: add, subtract, add
+or subtract one limb, "subtract the modulus if not below it", and "add the
+modulus if the subtraction borrowed". They do the same work whatever the
+numbers are, and none of the assembly branches.
+
+The firmware is built with all of them unless `ASM=0` is given; a build
+for another processor uses the C versions in `stack/crypto.c`, which
+compute exactly the same.
 
 - **How it is checked:** on the chip, by the benchmark firmware
   (`make flash-bench`): 20,000 rounds of random and extreme numbers through
-  both versions of all three routines, with no difference; and the X25519
-  and ECDSA answers, computed through the EMAC routines, equal the PC's.
+  both versions of all nine routines, with no difference; and the X25519
+  and ECDSA answers, computed through the assembly routines, equal the
+  PC's.
 - **The reference manual is wrong about one register layout.** Figures 4-5
   and 4-6 of the MCF52235 manual (rev. 7) show the upper 16 bits of
   accumulators 0 and 2 in the upper half of `ACCext01` and `ACCext23`. On
@@ -291,11 +305,12 @@ nearly all their time: the 256-bit product, the Montgomery reduction, and
   the accumulators and the mode register as they are. The firmware has no
   interrupt handlers and no other EMAC code; anything added must save and
   restore them.
-- **What is left:** of the 569 ms, the EMAC routines themselves now take
-  roughly half (an estimate from their timings and the number of
-  multiplications, not a measurement); the rest is additions, subtractions
-  and copying in C around them, which could be written in assembly as well. Squaring has no routine
-  of its own.
+- **What is left:** of the 450 ms, about 375 are the two public-key
+  operations, and of those the products and reductions themselves are
+  about 270 (an estimate from their timings and the number of
+  multiplications, not a measurement). What could still be gained is
+  there: squaring has no routine of its own, and the reduction is the
+  general one although the P-256 prime allows one without multiplications.
 
 ## MQTT client
 
@@ -400,7 +415,7 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | MQTT on the board, against mosquitto 2.1.2 on the PC | Status through mosquitto; retained announcement `1`; LED switched four times with `mosquitto_pub`, status and web server agreeing; the whole of `board_test.py` passes while MQTT is connected; nothing objected to in mosquitto's log |
 | MQTT on the board with the PC's firewall closed | Four connection attempts in 40 s with no answer; the client kept retrying with growing pauses and the rest of the firmware ran normally |
 | Cryptography on the board (`make flash-bench`) | Every answer equal to the PC's (the chip is big-endian); timings in the "TLS" section; stack used from `main()`: X25519 1.1 kB, a signature 2.1 kB in one go (in the firmware both are done in small steps) |
-| HTTPS on the board (`make firmware TLS=1`, `board_tls_test.py`, 2026-12-23) | TLS 1.3 handshake with the certificate verified by Python and by curl: 3.3 s (3,244 ms on the board's clock) with the arithmetic in C, 0.6 s (569 ms) with the EMAC routines, both passing the whole test; 100 pings during a handshake: none lost, average 4 ms, slowest 22 ms in C, average 1 ms, slowest 44 ms with the EMAC; 100 requests on one connection in 0.9 s; LED switched; cross-site POST and foreign `Host` refused; password over HTTPS (401, 401, 429, 200 on one connection); a second client turned away without disturbing the first; a TLS 1.2 client refused; a client without the certificate refuses the board; no plain HTTP port; a request with a browser's headers (734 bytes) answered; stack used 1,560 bytes of the 7,676 between the variables and the top of RAM |
+| HTTPS on the board (`make firmware TLS=1`, `board_tls_test.py`, 2026-12-23) | TLS 1.3 handshake with the certificate verified by Python and by curl: 3.3 s (3,244 ms on the board's clock) with the arithmetic in C, 0.6 s (569 ms) with the EMAC multiplication, 0.45 s (450 ms) with the additions and subtractions in assembly as well, each passing the whole test; 100 pings during a handshake: none lost, average 4 ms, slowest 22 ms in C, average 1 ms, slowest 44 ms with the EMAC; 100 requests on one connection in 0.9 s; LED switched; cross-site POST and foreign `Host` refused; password over HTTPS (401, 401, 429, 200 on one connection); a second client turned away without disturbing the first; a TLS 1.2 client refused; a client without the certificate refuses the board; no plain HTTP port; a request with a browser's headers (734 bytes) answered; stack used 1,560 bytes of the 7,676 between the variables and the top of RAM |
 | Many clients in the same instant, on the board (2026-12-23) | Of 12 clients connecting at once, between 6 and 12 were served in nine runs; the others gave up after 5 s or were told 408. No wrong answer in any run, and the board served normally straight afterwards. Believed cause, reproduced on the PC build by dropping a quarter of the received frames but not confirmed on the board itself: the Ethernet driver has room for four received frames, a burst overflows it, and a Linux client whose request was lost repeats it only after 3 s. `board_test.py` now accepts 6 or more served and no wrong answers |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
@@ -557,7 +572,7 @@ independent review.
   worked. The wait cured it; why touching the controller during its reset
   ends in that exception was not established.
 - **Size:** 28.0 kB of flash, 25.3 kB of the 32 kB RAM (with MQTT built
-  in: about 6 kB and 1 kB more; with HTTPS: 52.2 kB and 25.1 kB, leaving
+  in: about 6 kB and 1 kB more; with HTTPS: 52.8 kB and 25.1 kB, leaving
   7.6 kB for the call stack and anything else, of which 1.6 kB was seen in
   use) (three TCP
   connections, three HTTP requests at once), plus 2 kB reserved for the
