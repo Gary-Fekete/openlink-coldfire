@@ -287,6 +287,63 @@ struct dns_resolver {
     uint32_t sent, answered, failed, timeouts, ignored, cache_hits;
 };
 
+/* ------------------------------------------------------------------ */
+/* HTTP server state                                                   */
+/* ------------------------------------------------------------------ */
+
+enum http_method { HTTP_GET, HTTP_POST };
+
+/* A request, as the handler sees it. Everything points into the
+ * connection's buffer and is valid only during the handler call. */
+struct http_request {
+    uint8_t method;         /* HTTP_GET or HTTP_POST. A HEAD request is shown as
+                               a GET; the server leaves out the body itself. */
+    const char *path;       /* "/api/status": starts with '/', ends at the '?',
+                               zero-terminated, %-escapes not decoded */
+    const char *query;      /* what followed the '?', or "" */
+    const uint8_t *body;    /* of a POST */
+    uint16_t body_len;
+};
+
+#define NET_HTTP_HEAD_MAX   256     /* room for the header of a response */
+
+struct http_conn {
+    uint8_t state;          /* 0 = free */
+    uint8_t head_only;      /* a HEAD request: send no body */
+    uint8_t replied;
+    struct tcp_sock *sock;
+    uint32_t started_ms;    /* when the connection opened */
+    uint32_t progress_ms;   /* when the client last took some of the response */
+    uint16_t req_len;       /* bytes of the request received so far */
+    uint16_t head_len, head_sent;
+    const uint8_t *body;    /* what is left of the response body */
+    uint32_t body_left;
+    char head[NET_HTTP_HEAD_MAX];
+    char req[NET_HTTP_REQ_MAX];
+    char scratch[NET_HTTP_SCRATCH];
+};
+
+/* Called for each complete request. It must answer with http_reply()
+ * before it returns; if it does not, the client gets "404 Not Found". */
+typedef void (*http_handler_fn)(struct net *n, struct http_conn *c, const struct http_request *req);
+
+struct http_server {
+    uint16_t port;          /* 0 = not running */
+    http_handler_fn handler;
+    struct http_conn conn[NET_HTTP_CONNS];
+    /* Counters */
+    uint32_t requests, bad_requests, timeouts, refused, forbidden;
+};
+
+/* Text put together piece by piece in a fixed buffer, for platforms with
+ * no printf. It is always zero-terminated; what does not fit is dropped
+ * and noted in `truncated`. */
+struct http_text {
+    char *buf;
+    uint16_t size, len;
+    uint8_t truncated;
+};
+
 struct net {
     /* Configuration */
     mac_t mac;
@@ -315,6 +372,7 @@ struct net {
 
     struct dhcp_client dhcp;
     struct dns_resolver dns;
+    struct http_server http;
 
     struct tcp_listener tcp_listen[NET_TCP_LISTENERS];
     struct tcp_sock tcp[NET_TCP_SOCKETS];
@@ -513,6 +571,63 @@ ip4_t dns_server(const struct net *n);
 void dns_flush(struct net *n);
 
 /* ------------------------------------------------------------------ */
+/* HTTP server                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Serve HTTP on a port (80 as a rule). Every request is handed to the
+ * handler, which answers it with http_reply(). GET, HEAD and POST are
+ * understood; each request gets its own connection, which is closed after
+ * the response ("Connection: close").
+ *
+ * A request, headers and body together, must fit in NET_HTTP_REQ_MAX
+ * bytes. There is no encryption and no authentication: anybody who can
+ * reach the port can make any request. What is refused (with 403, see
+ * NET_HTTP_CHECK_ORIGIN) are requests that a web browser was tricked into
+ * making by a page from somewhere else.
+ *
+ * @return 0 on success, -1 if the port is taken or the server runs already
+ */
+int http_start(struct net *n, uint16_t port, http_handler_fn handler);
+
+/* Stop serving and drop the requests in progress */
+void http_stop(struct net *n);
+
+/*
+ * Answer the request. body must stay valid and unchanged until it has
+ * been sent, which is after this call returns: use constant data, or the
+ * connection's own buffer from http_scratch(). It may be any length.
+ *
+ * @param status  200, 404, ... (the reason phrase is added)
+ * @param type    content type, e.g. "text/html; charset=utf-8"
+ */
+void http_reply(struct net *n, struct http_conn *c, uint16_t status, const char *type,
+                const void *body, uint32_t len);
+
+/* A buffer of NET_HTTP_SCRATCH bytes that belongs to this request, for a
+ * body made up on the spot. Start a text in it with http_text_begin(). */
+char *http_scratch(struct http_conn *c);
+
+/* 1 if the request's path is exactly this */
+int http_path_is(const struct http_request *req, const char *path);
+
+/*
+ * The value of a parameter in the query ("?led=1&on=yes"), with %-escapes
+ * and '+' decoded. Returns its length, or -1 if there is no such parameter,
+ * it is malformed, or it does not fit in out (size bytes, zero-terminated).
+ */
+int http_query_param(const struct http_request *req, const char *name, char *out, uint16_t size);
+
+/* As http_query_param(), for the body of a POST sent by an HTML form */
+int http_form_param(const struct http_request *req, const char *name, char *out, uint16_t size);
+
+/* Putting text together without printf */
+void http_text_begin(struct http_text *t, char *buf, uint16_t size);
+void http_put(struct http_text *t, const char *s);
+void http_put_uint(struct http_text *t, uint32_t value);
+void http_put_ip(struct http_text *t, ip4_t addr);
+
+/* ------------------------------------------------------------------ */
 /* TCP                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -553,7 +668,8 @@ int tcp_is_open(const struct tcp_sock *s);
 /*
  * Close after everything queued has been sent. Data that arrives
  * afterwards is discarded. TCP_EV_CLOSED follows when the peer has
- * acknowledged the close.
+ * acknowledged the close and has closed its side too. After that event
+ * the socket must not be used any more.
  */
 void tcp_close(struct net *n, struct tcp_sock *s);
 
@@ -581,6 +697,7 @@ void tcp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *seg, uint16_t
 void tcp_poll(struct net *n);
 void dhcp_poll(struct net *n);
 void dns_poll(struct net *n);
+void http_poll(struct net *n);
 /* As ip4_send() and udp_send(), with the source address given (DHCP sends
  * from 0.0.0.0 until it has a lease) */
 int ip4_send_from(struct net *n, ip4_t src, ip4_t dst, uint8_t proto, uint16_t payload_len);

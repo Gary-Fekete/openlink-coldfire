@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 ip tuntap add dev tap0 mode tap || { echo "cannot create tap0 (run under: unshare -Urn)"; exit 1; }
 ip addr add 10.99.0.1/24 dev tap0
 ip link set tap0 up
-./build/tap_stack tap0 10.99.0.2 255.255.255.0 "${RUN_SECONDS:-12}" > build/interop-stack.log 2>&1 &
+./build/tap_stack tap0 10.99.0.2 255.255.255.0 "${RUN_SECONDS:-30}" > build/interop-stack.log 2>&1 &
 STACK=$!
 sleep 0.5
 fail=0
@@ -115,6 +115,118 @@ except ConnectionRefusedError:
     print("  closed port: refused, as it should be")
 except Exception as e:
     print("  closed port:", type(e).__name__); bad += 1
+sys.exit(1 if bad else 0)
+PY
+
+echo "--- HTTP with curl"
+B=http://10.99.0.2
+check() { if [ "$2" = "$3" ]; then echo "  $1: $2"; else echo "  $1: got '$2', expected '$3'"; fail=1; fi; }
+if command -v curl >/dev/null; then
+    check "GET /" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{content_type} %{size_download}' $B/)" "200 text/html; charset=utf-8 141"
+    check "GET / body" "$(curl -s -m 5 $B/ | sed -n 3p)" "<body><h1>It works</h1><p>Served by the stack on a TAP device.</p></body></html>"
+    check "HEAD /big" "$(curl -s -m 5 -I $B/big | tr -d '\r' | grep -i '^content-length')" "Content-Length: 100000"
+    check "GET /big (100 kB) checksum" "$(curl -s -m 20 $B/big | sha256sum | cut -c1-16)" \
+        "$(python3 -I -c 'import sys; sys.stdout.buffer.write(bytes((i*7 + i//251) & 255 for i in range(100000)))' | sha256sum | cut -c1-16)"
+    check "GET /api/add" "$(curl -s -m 5 "$B/api/add?a=40&b=2")" "42"
+    check "POST /api/echo" "$(curl -s -m 5 -d 'hello from curl' $B/api/echo)" "hello from curl"
+    check "GET /api/echo" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' $B/api/echo)" "405"
+    check "unknown page" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' $B/nothing)" "404"
+    check "PUT" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X PUT -d x $B/)" "501"
+    # what a browser sends when a page from elsewhere tries to use it against the device
+    check "Host of another site (DNS rebinding)" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: evil.example' $B/)" "403"
+    check "Host is the device's name" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: coldfire' $B/)" "200"
+    check "POST from another site's page" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Origin: http://evil.example' -d x $B/api/echo)" "403"
+    check "POST from the device's own page" "$(curl -s -m 5 -H 'Origin: http://10.99.0.2' -d own $B/api/echo)" "own"
+    check "framing forbidden" "$(curl -s -m 5 -I $B/ | tr -d '\r' | grep -i '^x-frame-options')" "X-Frame-Options: DENY"
+    check "status is JSON" "$(curl -s -m 5 $B/api/status | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(sorted(d))')" "['requests', 'tcp_rx', 'tcp_tx', 'uptime_ms']"
+else
+    echo "  curl is not installed; skipped"
+fi
+
+echo "--- HTTP with Python clients"
+python3 -I - <<'PY' || fail=1
+import http.client, socket, sys, time, threading
+host = "10.99.0.2"; bad = 0
+big = bytes((i*7 + i//251) & 255 for i in range(100000))
+# 300 requests one after the other, as fast as they go
+t0 = time.time(); ok = 0
+for i in range(300):
+    c = http.client.HTTPConnection(host, 80, timeout=5)
+    c.request("GET", "/api/add?a=%d&b=1" % i)
+    r = c.getresponse()
+    if r.status == 200 and r.read() == b"%d\n" % (i + 1) and r.getheader("Connection") == "close": ok += 1
+    c.close()
+dt = time.time() - t0
+print("  300 requests in a row: %d correct, %.2f s (%.0f a second)" % (ok, dt, 300 / dt))
+if ok != 300: bad += 1
+# 12 clients at once, each fetching the 100 kB page: more than there are sockets
+results = []
+def worker():
+    try:
+        c = http.client.HTTPConnection(host, 80, timeout=20)
+        c.request("GET", "/big"); r = c.getresponse(); results.append(r.status == 200 and r.read() == big); c.close()
+    except Exception as e:
+        results.append(type(e).__name__)
+threads = [threading.Thread(target=worker) for _ in range(12)]
+t0 = time.time()
+for t in threads: t.start()
+for t in threads: t.join()
+print("  12 clients at once fetching 100 kB each: %d intact in %.1f s%s" % (
+    sum(1 for x in results if x is True), time.time() - t0,
+    "" if all(x is True for x in results) else "  failures: %s" % [x for x in results if x is not True]))
+if not all(x is True for x in results): bad += 1
+# a client that closes its sending side right after the request still gets the answer
+s = socket.create_connection((host, 80), timeout=5)
+s.sendall(b"GET / HTTP/1.0\r\n\r\n"); s.shutdown(socket.SHUT_WR)
+data = b""
+while True:
+    b = s.recv(4096)
+    if not b: break
+    data += b
+s.close()
+half = data.startswith(b"HTTP/1.1 200 OK\r\n") and data.endswith(b"</html>\n")
+print("  request followed by a half-close: %s" % ("answered in full" if half else "NOT answered properly"))
+if not half: bad += 1
+# the request in three pieces with pauses
+s = socket.create_connection((host, 80), timeout=5)
+for piece in (b"POST /api/echo HT", b"TP/1.1\r\nContent-Length: 6\r\n", b"\r\nabc", b"def"):
+    s.sendall(piece); time.sleep(0.15)
+data = b""
+while True:
+    b = s.recv(4096)
+    if not b: break
+    data += b
+s.close()
+pieces = data.startswith(b"HTTP/1.1 200 OK\r\n") and data.endswith(b"\r\n\r\nabcdef")
+print("  request sent in four pieces: %s" % ("answered" if pieces else "NOT answered properly"))
+if not pieces: bad += 1
+# a request that never completes is answered with 408 after five seconds and closed
+s = socket.create_connection((host, 80), timeout=10)
+s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n")
+t0 = time.time(); data = b""
+while True:
+    b = s.recv(4096)
+    if not b: break
+    data += b
+dt = time.time() - t0
+s.close()
+slow = data.startswith(b"HTTP/1.1 408 ") and 4.5 < dt < 6.5
+print("  unfinished request: %s after %.1f s" % (data[:12].decode("latin1"), dt))
+if not slow: bad += 1
+# rubbish
+s = socket.create_connection((host, 80), timeout=5)
+s.sendall(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + bytes(600))      # the start of a TLS handshake
+data = b""
+try:
+    while True:
+        b = s.recv(4096)
+        if not b: break
+        data += b
+except OSError:
+    pass
+s.close()
+print("  a TLS handshake on the plain port: %s" % data[:12].decode("latin1"))
+if not data.startswith(b"HTTP/1.1 4"): bad += 1
 sys.exit(1 if bad else 0)
 PY
 

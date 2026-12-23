@@ -1,7 +1,11 @@
 /*
  * TCP/IP stack demonstration for the M52233DEMO board.
  *
- * Services: answers ping; UDP echo on port 7; TCP echo on port 7.
+ * Services: answers ping; UDP echo on port 7; TCP echo on port 7; a web
+ * server on port 80 with a status page ("/"), the same figures as JSON
+ * ("/api/status") and a switch for LED 3 (POST "/api/led", on=0 or 1).
+ * The web server has no password: anyone who can reach the board can read
+ * the status and switch the LED.
  *
  * Address: asked of a DHCP server when the Ethernet link comes up. If
  * none has answered after DHCP_FALLBACK_MS, the fixed address below is
@@ -12,8 +16,8 @@
  * gave. The result is in g_main, for a debugger.
  *
  * LEDs: 0 blinks once a second while the main loop runs, 1 shows the
- * Ethernet link, 2 toggles on every received frame, 3 toggles on every
- * transmitted frame.
+ * Ethernet link, 2 toggles on every frame received or transmitted, 3 is
+ * switched from the web page.
  */
 #include <stdint.h>
 #include "board.h"
@@ -51,6 +55,98 @@ volatile struct {
 } g_main;
 
 enum { LOOKUP_NONE, LOOKUP_RUNNING, LOOKUP_ANSWERED, LOOKUP_NO_ADDRESS, LOOKUP_NOT_STARTED };
+
+/* ------------------------------------------------------------------ */
+/* Web pages                                                           */
+/* ------------------------------------------------------------------ */
+
+#define USER_LED    3
+static uint8_t g_user_led;
+
+/* The status page. It asks for /api/status every two seconds and shows
+ * what comes back; it loads nothing from anywhere else. */
+static const char PAGE_ROOT[] =
+    "<!doctype html>\n"
+    "<html><head><meta charset=\"utf-8\">\n"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+    "<title>M52233DEMO</title>\n"
+    "<style>body{font:16px sans-serif;margin:2em;max-width:36em}"
+    "td{padding:.2em 1.5em .2em 0}button{font:inherit;padding:.4em 1em;margin-right:.5em}</style>\n"
+    "</head><body>\n"
+    "<h1>M52233DEMO</h1>\n"
+    "<p>ColdFire MCF52233, running a TCP/IP stack written from scratch.</p>\n"
+    "<table id=\"t\"></table>\n"
+    "<p>LED 3: <button onclick=\"led(1)\">On</button><button onclick=\"led(0)\">Off</button></p>\n"
+    "<script>\n"
+    "function show(d){var t=document.getElementById('t');t.textContent='';"
+    "for(var k in d){var r=t.insertRow();r.insertCell().textContent=k;r.insertCell().textContent=d[k]}}\n"
+    "function get(){fetch('/api/status').then(function(r){return r.json()}).then(show).catch(function(){})}\n"
+    "function led(on){fetch('/api/led',{method:'POST',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'on='+on}).then(get)}\n"
+    "get();setInterval(get,2000);\n"
+    "</script>\n"
+    "</body></html>\n";
+
+static void put_field(struct http_text *t, const char *name, uint32_t value, int last) {
+    http_put(t, "\"");
+    http_put(t, name);
+    http_put(t, "\": ");
+    http_put_uint(t, value);
+    http_put(t, last ? "\n}\n" : ",\n");
+}
+
+/* The figures of the status page, as JSON */
+static void reply_status(struct net *n, struct http_conn *c) {
+    struct http_text t;
+
+    http_text_begin(&t, http_scratch(c), NET_HTTP_SCRATCH);
+    http_put(&t, "{\n\"address\": \"");
+    http_put_ip(&t, n->ip);
+    http_put(&t, "\",\n\"address_from\": \"");
+    http_put(&t, dhcp_bound(n) ? "DHCP" : "fixed (no DHCP server answered)");
+    http_put(&t, "\",\n\"link\": \"");
+    http_put(&t, g_fec.speed100 ? "100 Mbit/s " : "10 Mbit/s ");
+    http_put(&t, g_fec.full_duplex ? "full duplex" : "half duplex");
+    http_put(&t, "\",\n");
+    put_field(&t, "uptime_s", n->now_ms / 1000u, 0);
+    put_field(&t, "frames_received", g_fec.rx_frames, 0);
+    put_field(&t, "frames_sent", g_fec.tx_frames, 0);
+    put_field(&t, "pings_answered", n->stats.icmp_echo_rx, 0);
+    put_field(&t, "http_requests", n->http.requests, 0);
+    put_field(&t, "led3", g_user_led, 1);
+    http_reply(n, c, t.truncated ? 500 : 200, "application/json", t.buf, t.len);
+}
+
+static void web_handler(struct net *n, struct http_conn *c, const struct http_request *req) {
+    char value[4];
+
+    if (http_path_is(req, "/")) {
+        if (req->method == HTTP_GET) {
+            http_reply(n, c, 200, "text/html; charset=utf-8", PAGE_ROOT, sizeof(PAGE_ROOT) - 1);
+        } else {
+            http_reply(n, c, 405, "text/plain", "GET only\n", 9);
+        }
+    } else if (http_path_is(req, "/api/status")) {
+        if (req->method == HTTP_GET) {
+            reply_status(n, c);
+        } else {
+            http_reply(n, c, 405, "text/plain", "GET only\n", 9);
+        }
+    } else if (http_path_is(req, "/api/led")) {
+        /* Changing something is done with POST, never with GET */
+        if (req->method != HTTP_POST) {
+            http_reply(n, c, 405, "text/plain", "POST only\n", 10);
+        } else if (http_form_param(req, "on", value, sizeof(value)) == 1 &&
+                   (value[0] == '0' || value[0] == '1')) {
+            g_user_led = (uint8_t)(value[0] == '1');
+            board_led(USER_LED, g_user_led);
+            reply_status(n, c);
+        } else {
+            http_reply(n, c, 400, "text/plain", "on=0 or on=1\n", 13);
+        }
+    }
+    /* anything else: the server answers 404 */
+}
 
 static void fallback_arm(uint32_t now) {
     g_main.fallback_at_ms = now + DHCP_FALLBACK_MS;
@@ -144,6 +240,7 @@ int main(void) {
     net_init(&g_net, &MAC, fec_send, 0);
     udp_bind(&g_net, 7, udp_echo, 0);
     tcp_listen(&g_net, 7, tcp_echo, 0);
+    http_start(&g_net, 80, web_handler);
 
     fec_init(&MAC);
 
@@ -180,13 +277,10 @@ int main(void) {
             board_led_toggle(0);
         }
         board_led(1, g_fec.link);
-        if (g_fec.rx_frames != seen_rx) {
+        if (g_fec.rx_frames != seen_rx || g_fec.tx_frames != seen_tx) {
             seen_rx = g_fec.rx_frames;
-            board_led_toggle(2);
-        }
-        if (g_fec.tx_frames != seen_tx) {
             seen_tx = g_fec.tx_frames;
-            board_led_toggle(3);
+            board_led_toggle(2);
         }
 
         g_main.uptime_ms = now;

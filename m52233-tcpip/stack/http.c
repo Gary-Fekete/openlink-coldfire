@@ -1,0 +1,705 @@
+/*
+ * A small HTTP/1.1 server (RFC 9110, RFC 9112) on top of the TCP layer.
+ *
+ * One request per connection: the response says "Connection: close" and
+ * the connection is closed after it. GET, HEAD and POST are understood. A
+ * request, headers and body together, has to fit in NET_HTTP_REQ_MAX
+ * bytes; responses may be any length and are sent as the client takes
+ * them.
+ *
+ * Against clients that hold connections open, a request must be complete
+ * within NET_HTTP_REQUEST_TIMEOUT_MS, the client must keep taking the
+ * response, and the whole exchange is limited in time.
+ *
+ * Against web pages from elsewhere that use a visitor's browser to get at
+ * the device (NET_HTTP_CHECK_ORIGIN):
+ *  - A request whose Host header names neither our address nor our host
+ *    name is refused. That stops "DNS rebinding", where a page makes its
+ *    own site's name resolve to the device's address so that the browser
+ *    lets it read the device's pages.
+ *  - A POST whose Origin header names another site is refused. That stops
+ *    a page from elsewhere submitting a form to the device (cross-site
+ *    request forgery). Requests without the header, as tools like curl
+ *    make them, are not affected.
+ *  - Every response forbids being shown in a frame, so that the device's
+ *    buttons cannot be put under a visitor's mouse by another page.
+ * None of this is authentication: a program on the network can still make
+ * any request it likes.
+ *
+ * Not implemented: keeping a connection for several requests, chunked
+ * request bodies, compression, ranges, conditional requests, TLS.
+ */
+#include <string.h>
+#include "net.h"
+
+enum { HC_FREE = 0, HC_REQUEST, HC_RESPOND, HC_CLOSING };
+
+/* ------------------------------------------------------------------ */
+/* Text without printf                                                 */
+/* ------------------------------------------------------------------ */
+
+void http_text_begin(struct http_text *t, char *buf, uint16_t size) {
+    t->buf = buf;
+    t->size = size;
+    t->len = 0;
+    t->truncated = 0;
+    if (size) {
+        buf[0] = '\0';
+    }
+}
+
+static void text_char(struct http_text *t, char c) {
+    if ((uint32_t)t->len + 1u < t->size) {
+        t->buf[t->len++] = c;
+        t->buf[t->len] = '\0';
+    } else {
+        t->truncated = 1;
+    }
+}
+
+void http_put(struct http_text *t, const char *s) {
+    while (*s) {
+        text_char(t, *s++);
+    }
+}
+
+void http_put_uint(struct http_text *t, uint32_t value) {
+    char digits[10];
+    int count = 0;
+
+    do {
+        digits[count++] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value);
+    while (count) {
+        text_char(t, digits[--count]);
+    }
+}
+
+void http_put_ip(struct http_text *t, ip4_t addr) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        http_put_uint(t, (addr >> shift) & 0xFFu);
+        if (shift) {
+            text_char(t, '.');
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Small string helpers (the firmware links no C library)              */
+/* ------------------------------------------------------------------ */
+
+static char lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static int str_equal(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* 1 if the len characters at s are, without regard to case, the lower-case text */
+static int is_word(const char *s, uint16_t len, const char *text) {
+    for (uint16_t i = 0; i < len; i++) {
+        if (text[i] == '\0' || lower(s[i]) != text[i]) {
+            return 0;
+        }
+    }
+    return text[len] == '\0';
+}
+
+static int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c = lower(c);
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+int http_path_is(const struct http_request *req, const char *path) {
+    return str_equal(req->path, path);
+}
+
+/*
+ * Find name=value in "a=1&b=2" text of the given length and decode the
+ * value into out.
+ */
+static int param_find(const char *text, uint16_t len, const char *name, char *out, uint16_t size) {
+    uint16_t i = 0;
+
+    while (i < len) {
+        /* one "name=value" piece, up to the next '&' */
+        uint16_t start = i;
+        while (i < len && text[i] != '&') {
+            i++;
+        }
+        uint16_t end = i;
+        if (i < len) {
+            i++;
+        }
+
+        uint16_t k = start;
+        const char *want = name;
+        while (k < end && *want && text[k] == *want) {
+            k++;
+            want++;
+        }
+        if (*want != '\0' || (k < end && text[k] != '=')) {
+            continue;                   /* another name */
+        }
+        if (k < end) {
+            k++;                        /* past the '=' */
+        }
+
+        uint16_t o = 0;
+        while (k < end) {
+            char c = text[k++];
+            if (c == '+') {
+                c = ' ';
+            } else if (c == '%') {
+                if (k + 2 > end) {
+                    return -1;          /* an escape cut short */
+                }
+                int hi = hex_value(text[k]), lo = hex_value(text[k + 1]);
+                if (hi < 0 || lo < 0) {
+                    return -1;
+                }
+                c = (char)(hi * 16 + lo);
+                k = (uint16_t)(k + 2);
+                if (c == '\0') {
+                    return -1;          /* would cut the value short unnoticed */
+                }
+            }
+            if ((uint32_t)o + 1u >= size) {
+                return -1;              /* does not fit */
+            }
+            out[o++] = c;
+        }
+        if (size == 0) {
+            return -1;
+        }
+        out[o] = '\0';
+        return o;
+    }
+    return -1;
+}
+
+int http_query_param(const struct http_request *req, const char *name, char *out, uint16_t size) {
+    uint16_t len = 0;
+    while (req->query[len]) {
+        len++;
+    }
+    return param_find(req->query, len, name, out, size);
+}
+
+int http_form_param(const struct http_request *req, const char *name, char *out, uint16_t size) {
+    return param_find((const char *)req->body, req->body_len, name, out, size);
+}
+
+/* ------------------------------------------------------------------ */
+/* Responses                                                           */
+/* ------------------------------------------------------------------ */
+
+static const char *reason(uint16_t status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 204: return "No Content";
+        case 303: return "See Other";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 413: return "Content Too Large";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 503: return "Service Unavailable";
+        case 505: return "HTTP Version Not Supported";
+        default:  return "Status";
+    }
+}
+
+static void conn_free(struct http_conn *c) {
+    c->state = HC_FREE;
+    c->sock = NULL;
+    c->body = NULL;
+    c->body_left = 0;
+}
+
+/* Hand as much of the response to TCP as it will take */
+static void http_pump(struct net *n, struct http_conn *c) {
+    while (c->head_sent < c->head_len) {
+        uint16_t took = tcp_send(n, c->sock, (const uint8_t *)c->head + c->head_sent,
+                                 (uint16_t)(c->head_len - c->head_sent));
+        if (took == 0) {
+            return;
+        }
+        c->head_sent = (uint16_t)(c->head_sent + took);
+    }
+    while (c->body_left) {
+        uint16_t chunk = c->body_left > 0x4000u ? 0x4000u : (uint16_t)c->body_left;
+        uint16_t took = tcp_send(n, c->sock, c->body, chunk);
+        if (took == 0) {
+            return;
+        }
+        c->body += took;
+        c->body_left -= took;
+    }
+    /* Everything is with TCP: close once it has gone out */
+    c->state = HC_CLOSING;
+    tcp_close(n, c->sock);
+}
+
+void http_reply(struct net *n, struct http_conn *c, uint16_t status, const char *type,
+                const void *body, uint32_t len) {
+    struct http_text t;
+
+    if (!c || c->state != HC_REQUEST || c->replied) {
+        return;                         /* answered already, or no request to answer */
+    }
+    if (!body) {
+        len = 0;
+    }
+
+    http_text_begin(&t, c->head, sizeof(c->head));
+    http_put(&t, "HTTP/1.1 ");
+    http_put_uint(&t, status);
+    http_put(&t, " ");
+    http_put(&t, reason(status));
+    http_put(&t, "\r\nContent-Type: ");
+    http_put(&t, type ? type : "application/octet-stream");
+    http_put(&t, "\r\nContent-Length: ");
+    http_put_uint(&t, len);
+    http_put(&t, "\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                 "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\r\n");
+    if (t.truncated) {
+        /* The content type was absurdly long: answer without one */
+        http_text_begin(&t, c->head, sizeof(c->head));
+        http_put(&t, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"
+                     "Connection: close\r\n\r\n");
+        len = 0;
+    }
+
+    c->head_len = t.len;
+    c->head_sent = 0;
+    c->body = body;
+    c->body_left = c->head_only ? 0 : len;
+    c->replied = 1;
+    c->state = HC_RESPOND;
+    c->progress_ms = n->now_ms;
+    http_pump(n, c);
+}
+
+char *http_scratch(struct http_conn *c) {
+    return c->scratch;
+}
+
+/* An error found by the server itself: a short text saying what */
+static void http_error(struct net *n, struct http_conn *c, uint16_t status) {
+    struct http_text t;
+
+    if (status == 403) {
+        n->http.forbidden++;
+    } else {
+        n->http.bad_requests++;
+    }
+    http_text_begin(&t, c->scratch, sizeof(c->scratch));
+    http_put_uint(&t, status);
+    http_put(&t, " ");
+    http_put(&t, reason(status));
+    http_put(&t, "\n");
+    http_reply(n, c, status, "text/plain", c->scratch, t.len);
+}
+
+/* ------------------------------------------------------------------ */
+/* Requests                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Offset of the first "\r\n\r\n" in the request so far, or -1 */
+static int head_end(const struct http_conn *c) {
+    for (uint16_t i = 0; i + 3 < c->req_len; i++) {
+        if (c->req[i] == '\r' && c->req[i + 1] == '\n' && c->req[i + 2] == '\r' && c->req[i + 3] == '\n') {
+            return i;
+        }
+    }
+    return -1;
+}
+
+#if NET_HTTP_CHECK_ORIGIN
+/* 1 if the len characters at s are, without regard to case, exactly text */
+static int same_text(const char *s, uint16_t len, const char *text) {
+    for (uint16_t i = 0; i < len; i++) {
+        if (text[i] == '\0' || lower(s[i]) != lower(text[i])) {
+            return 0;
+        }
+    }
+    return text[len] == '\0';
+}
+
+/*
+ * 1 if the value of a Host header names this device: its address as
+ * a.b.c.d, or its host name, with or without a port after it.
+ */
+static int host_is_ours(const struct net *n, const char *host, uint16_t len) {
+    char ours[16];
+    struct http_text t;
+
+    /* take off ":port", if it is one */
+    for (uint16_t i = len; i > 0; i--) {
+        char ch = host[i - 1];
+        if (ch == ':') {
+            if (i == len) {
+                return 0;               /* a colon with nothing after it */
+            }
+            len = (uint16_t)(i - 1);
+            break;
+        }
+        if (ch < '0' || ch > '9') {
+            break;
+        }
+    }
+    if (len == 0) {
+        return 0;
+    }
+    http_text_begin(&t, ours, sizeof(ours));
+    http_put_ip(&t, n->ip);
+    if (n->ip != IP4_ANY && same_text(host, len, ours)) {
+        return 1;
+    }
+#ifdef NET_DHCP_HOSTNAME
+    if (same_text(host, len, NET_DHCP_HOSTNAME)) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+#endif /* NET_HTTP_CHECK_ORIGIN */
+
+/*
+ * Look at the request received so far. Returns 0 if more has to arrive,
+ * 1 if it is complete and *req is filled in, or the HTTP status of the
+ * error it contains.
+ */
+static int http_parse(struct net *n, struct http_conn *c, struct http_request *req) {
+    int end = head_end(c);
+    char *r = c->req;
+
+    if (end < 0) {
+        /* No end of the headers yet. If the buffer is full there never will be. */
+        return c->req_len >= NET_HTTP_REQ_MAX - 1 ? 431 : 0;
+    }
+
+    /* ---- Request line: METHOD SP target SP HTTP/1.x ---- */
+    uint16_t line_end = 0;
+    while (r[line_end] != '\r') {
+        line_end++;                     /* ends at the latest at the final CR LF CR LF */
+    }
+    if (r[line_end + 1] != '\n') {
+        return 400;                     /* a bare CR */
+    }
+    uint16_t sp1 = 0;
+    while (sp1 < line_end && r[sp1] != ' ') {
+        sp1++;
+    }
+    uint16_t sp2 = (uint16_t)(sp1 + 1);
+    while (sp2 < line_end && r[sp2] != ' ') {
+        sp2++;
+    }
+    if (sp1 == 0 || sp1 >= line_end || sp2 >= line_end || sp2 == sp1 + 1) {
+        return 400;
+    }
+
+    const char *version = r + sp2 + 1;
+    uint16_t version_len = (uint16_t)(line_end - sp2 - 1);
+    if (version_len != 8 || memcmp(version, "HTTP/", 5) != 0) {
+        return 400;
+    }
+    if (memcmp(version + 5, "1.1", 3) != 0 && memcmp(version + 5, "1.0", 3) != 0) {
+        return 505;
+    }
+
+    c->head_only = 0;
+    if (sp1 == 3 && memcmp(r, "GET", 3) == 0) {
+        req->method = HTTP_GET;
+    } else if (sp1 == 4 && memcmp(r, "HEAD", 4) == 0) {
+        req->method = HTTP_GET;
+        c->head_only = 1;
+    } else if (sp1 == 4 && memcmp(r, "POST", 4) == 0) {
+        req->method = HTTP_POST;
+    } else {
+        return 501;
+    }
+
+    /* The target: a path, of visible characters only */
+    if (r[sp1 + 1] != '/') {
+        return 400;
+    }
+    for (uint16_t i = (uint16_t)(sp1 + 1); i < sp2; i++) {
+        if (r[i] <= 0x20 || r[i] >= 0x7F) {
+            return 400;
+        }
+    }
+
+    /* ---- Headers: the length of the body, and who is asking ---- */
+    uint32_t content_length = 0;
+    int have_length = 0;
+    uint16_t host_at = 0, host_len = 0, origin_at = 0, origin_len = 0;
+    int have_host = 0, have_origin = 0;
+    uint16_t pos = (uint16_t)(line_end + 2);
+    while (pos < (uint16_t)end + 2u) {
+        uint16_t eol = pos;
+        while (r[eol] != '\r') {
+            eol++;                      /* as above */
+        }
+        if (r[eol + 1] != '\n') {
+            return 400;
+        }
+        uint16_t colon = pos;
+        while (colon < eol && r[colon] != ':') {
+            colon++;
+        }
+        if (colon == pos || colon == eol) {
+            return 400;                 /* no name, or no colon */
+        }
+        uint16_t v = (uint16_t)(colon + 1);
+        while (v < eol && (r[v] == ' ' || r[v] == '\t')) {
+            v++;
+        }
+        uint16_t vend = eol;
+        while (vend > v && (r[vend - 1] == ' ' || r[vend - 1] == '\t')) {
+            vend--;
+        }
+
+        if (is_word(r + pos, (uint16_t)(colon - pos), "content-length")) {
+            uint32_t value = 0;
+            if (v == vend) {
+                return 400;
+            }
+            for (uint16_t i = v; i < vend; i++) {
+                if (r[i] < '0' || r[i] > '9' || value > 100000u) {
+                    return 400;
+                }
+                value = value * 10u + (uint32_t)(r[i] - '0');
+            }
+            if (have_length && value != content_length) {
+                return 400;             /* two lengths that disagree */
+            }
+            content_length = value;
+            have_length = 1;
+        } else if (is_word(r + pos, (uint16_t)(colon - pos), "transfer-encoding")) {
+            return 501;                 /* chunked bodies are not taken */
+        } else if (is_word(r + pos, (uint16_t)(colon - pos), "host")) {
+            if (have_host) {
+                return 400;             /* two of them: which would a browser have meant? */
+            }
+            have_host = 1;
+            host_at = v;
+            host_len = (uint16_t)(vend - v);
+        } else if (is_word(r + pos, (uint16_t)(colon - pos), "origin")) {
+            if (have_origin) {
+                return 400;
+            }
+            have_origin = 1;
+            origin_at = v;
+            origin_len = (uint16_t)(vend - v);
+        }
+        pos = (uint16_t)(eol + 2);
+    }
+
+#if NET_HTTP_CHECK_ORIGIN
+    /* A browser always says which host it thinks it is talking to. If
+     * that is not us, a page elsewhere is using it to reach us. */
+    if (have_host && !host_is_ours(n, r + host_at, host_len)) {
+        return 403;
+    }
+    /* A browser says which site's page makes a POST. It must be ours:
+     * "http://" and then the very host it gave above. */
+    if (have_origin && req->method == HTTP_POST) {
+        int same = have_host && origin_len == host_len + 7u &&
+                   same_text(r + origin_at, 7, "http://");
+        for (uint16_t i = 0; same && i < host_len; i++) {
+            same = lower(r[origin_at + 7 + i]) == lower(r[host_at + i]);
+        }
+        if (!same) {
+            return 403;
+        }
+    }
+#else
+    (void)n;
+    (void)host_at; (void)host_len; (void)origin_at; (void)origin_len;
+#endif
+
+    /* ---- Body ---- */
+    uint32_t body_at = (uint32_t)end + 4u;
+    if (body_at + content_length > NET_HTTP_REQ_MAX - 1u) {
+        return 413;
+    }
+    if (c->req_len < body_at + content_length) {
+        return 0;                       /* still arriving */
+    }
+
+    /* Split the target at '?' and end both parts with a zero */
+    r[sp2] = '\0';
+    req->path = r + sp1 + 1;
+    req->query = r + sp2;               /* "" */
+    for (uint16_t i = (uint16_t)(sp1 + 1); i < sp2; i++) {
+        if (r[i] == '?') {
+            r[i] = '\0';
+            req->query = r + i + 1;
+            break;
+        }
+    }
+    req->body = (const uint8_t *)r + body_at;
+    req->body_len = (uint16_t)content_length;
+    return 1;
+}
+
+/* More of the request has arrived */
+static void http_request_data(struct net *n, struct http_conn *c) {
+    struct http_request req;
+
+    uint16_t room = (uint16_t)(NET_HTTP_REQ_MAX - 1 - c->req_len);
+    c->req_len = (uint16_t)(c->req_len + tcp_recv(n, c->sock, (uint8_t *)c->req + c->req_len, room));
+
+    int result = http_parse(n, c, &req);
+    if (result == 0) {
+        return;
+    }
+    if (result != 1) {
+        http_error(n, c, (uint16_t)result);
+        return;
+    }
+
+    n->http.requests++;
+    if (n->http.handler) {
+        n->http.handler(n, c, &req);
+    }
+    if (!c->replied && c->state == HC_REQUEST) {
+        http_error(n, c, 404);
+    }
+}
+
+static void http_event(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
+    struct http_conn *c = s->user;
+
+    if (ev == TCP_EV_CONNECTED) {
+        c = NULL;
+        for (int i = 0; i < NET_HTTP_CONNS; i++) {
+            if (n->http.conn[i].state == HC_FREE) {
+                c = &n->http.conn[i];
+                break;
+            }
+        }
+        if (!c) {
+            n->http.refused++;
+            s->user = NULL;
+            tcp_abort(n, s);            /* busy: the client may try again */
+            return;
+        }
+        c->state = HC_REQUEST;
+        c->sock = s;
+        c->head_only = 0;
+        c->replied = 0;
+        c->req_len = 0;
+        c->head_len = c->head_sent = 0;
+        c->body = NULL;
+        c->body_left = 0;
+        c->started_ms = c->progress_ms = n->now_ms;
+        s->user = c;
+        return;
+    }
+
+    if (!c || c->sock != s || c->state == HC_FREE) {
+        return;
+    }
+
+    switch (ev) {
+        case TCP_EV_DATA:
+            if (c->state == HC_REQUEST) {
+                http_request_data(n, c);
+            }
+            break;                      /* anything after the request is not read */
+
+        case TCP_EV_SENT:
+            c->progress_ms = n->now_ms;
+            if (c->state == HC_RESPOND) {
+                http_pump(n, c);
+            }
+            break;
+
+        case TCP_EV_PEER_CLOSED:
+            /* The client stopped sending. If its request is not complete
+             * it never will be; otherwise it still gets its response. */
+            if (c->state == HC_REQUEST) {
+                c->state = HC_CLOSING;
+                tcp_close(n, s);
+            }
+            break;
+
+        case TCP_EV_CLOSED:
+            conn_free(c);
+            break;
+
+        default:
+            break;
+    }
+}
+
+void http_poll(struct net *n) {
+    if (n->http.port == 0) {
+        return;
+    }
+    for (int i = 0; i < NET_HTTP_CONNS; i++) {
+        struct http_conn *c = &n->http.conn[i];
+        if (c->state == HC_FREE) {
+            continue;
+        }
+        uint32_t age = n->now_ms - c->started_ms;
+
+        if (c->state == HC_REQUEST && age >= NET_HTTP_REQUEST_TIMEOUT_MS) {
+            /* The request did not come in time: say so and close */
+            n->http.timeouts++;
+            http_error(n, c, 408);
+        } else if (age >= NET_HTTP_TOTAL_TIMEOUT_MS ||
+                   (c->state != HC_REQUEST &&
+                    n->now_ms - c->progress_ms >= NET_HTTP_SEND_TIMEOUT_MS)) {
+            /* The client does not take the response: drop the connection */
+            struct tcp_sock *s = c->sock;
+            n->http.timeouts++;
+            conn_free(c);
+            s->user = NULL;
+            tcp_abort(n, s);
+        }
+    }
+}
+
+int http_start(struct net *n, uint16_t port, http_handler_fn handler) {
+    if (n->http.port != 0 || port == 0 || tcp_listen(n, port, http_event, NULL) != 0) {
+        return -1;
+    }
+    n->http.port = port;
+    n->http.handler = handler;
+    return 0;
+}
+
+void http_stop(struct net *n) {
+    if (n->http.port == 0) {
+        return;
+    }
+    tcp_unlisten(n, n->http.port);
+    for (int i = 0; i < NET_HTTP_CONNS; i++) {
+        struct http_conn *c = &n->http.conn[i];
+        if (c->state != HC_FREE) {
+            struct tcp_sock *s = c->sock;
+            conn_free(c);
+            s->user = NULL;
+            tcp_abort(n, s);
+        }
+    }
+    n->http.port = 0;
+    n->http.handler = NULL;
+}

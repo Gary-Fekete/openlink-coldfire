@@ -4,16 +4,162 @@
 usage: python3 tests/board_test.py <board-address> [--idle]
 
 Tests ping, the UDP and TCP echo services (port 7), closed ports, many
-clients at once and the limit on error replies. With --idle it also checks
+clients at once, the limit on error replies and the web server (port 80:
+the status page, the JSON status, the LED switch, refused requests, many
+requests in a row and at once). With --idle it also checks
 that silent connections are reset after the firmware's 60 s idle timeout
 (takes about 70 s). Needs no root. Exit status 0 if everything passed.
 """
+import http.client
+import json
 import os
 import select
 import socket
 import subprocess
 import sys
+import threading
 import time
+
+
+def http_tests(host):
+    """The firmware's web server. Returns the number of problems."""
+    bad = 0
+
+    def request(method, path, body=None, headers=None):
+        c = http.client.HTTPConnection(host, 80, timeout=5)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data
+
+    def raw(data, timeout=10):
+        s = socket.create_connection((host, 80), timeout=timeout)
+        s.sendall(data)
+        got = b""
+        try:
+            while True:
+                b = s.recv(4096)
+                if not b:
+                    break
+                got += b
+        except OSError:
+            pass
+        s.close()
+        return got
+
+    r, page = request("GET", "/")
+    ok = (r.status == 200 and r.getheader("Content-Type", "").startswith("text/html")
+          and int(r.getheader("Content-Length", "-1")) == len(page)
+          and r.getheader("Connection") == "close" and b"<h1>M52233DEMO</h1>" in page
+          and page.rstrip().endswith(b"</html>"))
+    print("HTTP status page: %d, %d bytes, %s" % (r.status, len(page), "as expected" if ok else "NOT as expected"))
+    bad += not ok
+
+    r, data = request("HEAD", "/")
+    ok = r.status == 200 and data == b"" and int(r.getheader("Content-Length", "-1")) == len(page)
+    print("HTTP HEAD: %s" % ("headers only, same length" if ok else "NOT as expected"))
+    bad += not ok
+
+    r, data = request("GET", "/api/status")
+    try:
+        status = json.loads(data)
+    except ValueError:
+        status = None
+    ok = (r.status == 200 and r.getheader("Content-Type") == "application/json" and isinstance(status, dict)
+          and status.get("address") == host and "uptime_s" in status and "led3" in status)
+    print("HTTP JSON status: %s" % (json.dumps(status) if status else repr(data[:80])))
+    bad += not ok
+
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    states = []
+    for on in (1, 0):
+        r, data = request("POST", "/api/led", body="on=%d" % on, headers=form)
+        try:
+            states.append((r.status, json.loads(data).get("led3")))
+        except ValueError:
+            states.append((r.status, None))
+    r, data = request("GET", "/api/status")
+    final = json.loads(data).get("led3") if r.status == 200 else None
+    ok = states == [(200, 1), (200, 0)] and final == 0
+    print("HTTP LED switch: on -> %s, off -> %s, status afterwards led3 = %s" % (states[0], states[1], final))
+    bad += not ok
+
+    codes = [
+        ("GET /api/led", request("GET", "/api/led")[0].status, 405),
+        ("POST /api/led with on=7", request("POST", "/api/led", body="on=7", headers=form)[0].status, 400),
+        ("POST /api/led with no body", request("POST", "/api/led", body="", headers=form)[0].status, 400),
+        ("unknown page", request("GET", "/nothing")[0].status, 404),
+        ("PUT", request("PUT", "/", body="x")[0].status, 501),
+        ("POST of 4 kB", request("POST", "/api/led", body="x" * 4000, headers=form)[0].status, 413),
+    ]
+    for label, payload, want in (
+            ("no HTTP version", b"GET /\r\n\r\n", b"400"),
+            ("HTTP/2.0", b"GET / HTTP/2.0\r\n\r\n", b"505"),
+            ("headers of 3 kB", b"GET / HTTP/1.1\r\nCookie: " + b"x" * 3000 + b"\r\n\r\n", b"431"),
+            ("random bytes", os.urandom(300) + b"\r\n\r\n", b"400")):
+        got = raw(payload)
+        codes.append((label, int(got[9:12]) if got[:9] == b"HTTP/1.1 " and got[9:12].isdigit() else got[:20], int(want)))
+    # what a browser sends when a page from elsewhere tries to use it against the board
+    codes += [
+        ("Host of another site", request("GET", "/", headers={"Host": "evil.example"})[0].status, 403),
+        ("POST from another site's page",
+         request("POST", "/api/led", body="on=1", headers=dict(form, Origin="http://evil.example"))[0].status, 403),
+        ("POST from the board's own page",
+         request("POST", "/api/led", body="on=0", headers=dict(form, Origin="http://" + host))[0].status, 200),
+    ]
+    r, data = request("GET", "/api/status")
+    codes.append(("LED untouched by the refused POST", json.loads(data).get("led3") if r.status == 200 else None, 0))
+    codes.append(("framing forbidden", r.getheader("X-Frame-Options"), "DENY"))
+    wrong = [c for c in codes if c[1] != c[2]]
+    print("HTTP refusals: %d of %d as expected%s" % (len(codes) - len(wrong), len(codes),
+                                                     "" if not wrong else "; wrong: %r" % wrong))
+    bad += len(wrong)
+
+    t0 = time.time()
+    good = 0
+    for i in range(200):
+        try:
+            r, data = request("GET", "/api/status")
+            good += r.status == 200 and data.startswith(b"{")
+        except OSError:
+            pass
+    dt = time.time() - t0
+    print("HTTP: 200 requests in a row, %d correct, %.1f s (%.0f a second)" % (good, dt, 200 / dt))
+    bad += good != 200
+
+    results = []
+
+    def worker():
+        try:
+            r, data = request("GET", "/")
+            results.append(r.status == 200 and data == page)
+        except Exception as e:      # noqa: BLE001 - report whatever went wrong
+            results.append(type(e).__name__)
+
+    threads = [threading.Thread(target=worker) for _ in range(12)]
+    t0 = time.time()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    intact = sum(1 for x in results if x is True)
+    print("HTTP: 12 clients at once (the board has 3 sockets): %d served in %.1f s%s" % (
+        intact, time.time() - t0, "" if intact == 12 else "; failures: %r" % [x for x in results if x is not True]))
+    bad += intact != 12
+
+    t0 = time.time()
+    got = raw(b"GET / HTTP/1.1\r\nHost: x\r\n", timeout=12)
+    dt = time.time() - t0
+    ok = got.startswith(b"HTTP/1.1 408 ") and 4.0 < dt < 7.0
+    print("HTTP unfinished request: %s after %.1f s" % (got[:12].decode("latin1") or "nothing", dt))
+    bad += not ok
+
+    r, data = request("GET", "/api/status")
+    ok = r.status == 200
+    print("HTTP after all that: %s" % ("still serving" if ok else "NOT serving"))
+    bad += not ok
+    return bad
 
 
 def main():
@@ -191,6 +337,17 @@ def main():
     print("100 datagrams to closed ports at once: %d error replies (the limit is 10 a second)" % refused)
     if not 1 <= refused <= 20:
         bad += 1
+
+    # ---- the web server, if the firmware has one
+    try:
+        socket.create_connection((host, 80), timeout=2).close()
+        has_http = True
+    except OSError:
+        has_http = False
+    if has_http:
+        bad += http_tests(host)
+    else:
+        print("HTTP: nothing answers on port 80; skipped")
 
     # ---- silent connections are reset after the idle timeout
     if idle:

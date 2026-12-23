@@ -12,7 +12,8 @@
  * the other, once there is an address, and prints the results. DNS_SERVER
  * sets the name server (otherwise the one from DHCP is used).
  *
- * Services: UDP echo on port 7, TCP echo on port 7.
+ * Services: UDP echo on port 7, TCP echo on port 7, HTTP on port 80
+ * (pages "/", "/big", "/api/status", "/api/add?a=1&b=2" and POST "/api/echo").
  */
 #define _DEFAULT_SOURCE
 #include <fcntl.h>
@@ -87,6 +88,46 @@ static void tcp_echo_event(struct net *n, struct tcp_sock *s, enum tcp_event ev)
         case TCP_EV_CLOSED:
             break;
     }
+}
+
+/* ---- HTTP pages ---- */
+
+static const char PAGE_ROOT[] =
+    "<!doctype html>\n<html><head><title>tap_stack</title></head>\n"
+    "<body><h1>It works</h1><p>Served by the stack on a TAP device.</p></body></html>\n";
+static uint8_t g_big[100000];
+static uint32_t g_start_ms;
+
+static void http_handler(struct net *n, struct http_conn *c, const struct http_request *req) {
+    char *out = http_scratch(c);
+    char a[16], b[16];
+
+    if (req->method == HTTP_GET && http_path_is(req, "/")) {
+        http_reply(n, c, 200, "text/html; charset=utf-8", PAGE_ROOT, sizeof(PAGE_ROOT) - 1);
+    } else if (req->method == HTTP_GET && http_path_is(req, "/big")) {
+        http_reply(n, c, 200, "application/octet-stream", g_big, sizeof(g_big));
+    } else if (req->method == HTTP_GET && http_path_is(req, "/api/status")) {
+        int len = snprintf(out, NET_HTTP_SCRATCH,
+                           "{\"uptime_ms\": %u, \"requests\": %u, \"tcp_rx\": %u, \"tcp_tx\": %u}\n",
+                           (unsigned)(n->now_ms - g_start_ms), (unsigned)n->http.requests,
+                           (unsigned)n->stats.tcp_rx, (unsigned)n->stats.tcp_tx);
+        http_reply(n, c, 200, "application/json", out, (uint32_t)len);
+    } else if (req->method == HTTP_GET && http_path_is(req, "/api/add")) {
+        if (http_query_param(req, "a", a, sizeof(a)) < 0 || http_query_param(req, "b", b, sizeof(b)) < 0) {
+            http_reply(n, c, 400, "text/plain", "need a and b\n", 13);
+        } else {
+            int len = snprintf(out, NET_HTTP_SCRATCH, "%ld\n", atol(a) + atol(b));
+            http_reply(n, c, 200, "text/plain", out, (uint32_t)len);
+        }
+    } else if (http_path_is(req, "/api/echo")) {
+        if (req->method != HTTP_POST) {
+            http_reply(n, c, 405, "text/plain", "POST only\n", 10);
+        } else {
+            memcpy(out, req->body, req->body_len);
+            http_reply(n, c, 200, "application/octet-stream", out, req->body_len);
+        }
+    }
+    /* anything else: the server answers 404 */
 }
 
 static ip4_t parse_ip(const char *text) {
@@ -198,8 +239,13 @@ int main(int argc, char **argv) {
     net_init(&net, &mac, tap_tx, NULL);
     udp_bind(&net, 7, echo_cb, NULL);
     tcp_listen(&net, 7, tcp_echo_event, NULL);
+    for (size_t i = 0; i < sizeof(g_big); i++) {
+        g_big[i] = (uint8_t)(i * 7 + i / 251);
+    }
+    http_start(&net, 80, http_handler);
 
     uint32_t start = now_ms();
+    g_start_ms = start;
     net_poll(&net, start);
     if (use_dhcp) {
         /* as the firmware does: the start-up time is the first entropy */
@@ -248,6 +294,9 @@ int main(int argc, char **argv) {
         printf("dhcp: state %u, lease renewed %u times\n", (unsigned)net.dhcp.state,
                (unsigned)net.dhcp.renewals);
     }
+    printf("http: %u requests, %u refused as bad, %u timed out, %u turned away\n",
+           (unsigned)net.http.requests, (unsigned)net.http.bad_requests, (unsigned)net.http.timeouts,
+           (unsigned)net.http.refused);
     if (net.dns.sent) {
         printf("dns: %u queries sent, %u answered, %u failed, %u timed out, %u ignored, %u from the cache\n",
                (unsigned)net.dns.sent, (unsigned)net.dns.answered, (unsigned)net.dns.failed,

@@ -226,6 +226,55 @@ static void test_lifecycle(void) {
     CHECK_EQ(g_app.closed, 1);
     CHECK_EQ(sock->state, 0);
 
+    /* We close first. The application is told the connection is over as
+     * soon as the peer has closed too; the socket itself lingers, to
+     * acknowledge the peer's FIN again should it be repeated. */
+    fresh();
+    snd = open_conn(40010);
+    sock = g_app.sock;
+    capture_reset(&g_cap);
+    tcp_close(&g_net, sock);
+    CHECK(cap_seg(0, &s) && s.flags == (ACK | FIN) && s.seq == snd);
+    send_tcp(40010, 1001, snd + 1, ACK, NULL, 0);           /* our FIN is acknowledged */
+    CHECK_EQ(g_app.closed, 0);
+    capture_reset(&g_cap);
+    send_tcp(40010, 1001, snd + 1, ACK | FIN, NULL, 0);     /* the peer closes */
+    CHECK_EQ(g_app.peer_closed, 1);
+    CHECK_EQ(g_app.closed, 1);                              /* told at once */
+    CHECK(cap_seg(0, &s) && s.flags == ACK && s.ack == 1002);
+    CHECK(sock->state != 0);                                /* lingering */
+    capture_reset(&g_cap);
+    send_tcp(40010, 1001, snd + 1, ACK | FIN, NULL, 0);     /* the FIN again: acknowledged again */
+    CHECK(cap_seg(0, &s) && s.flags == ACK && s.ack == 1002);
+    CHECK_EQ(g_app.closed, 1);                              /* and not reported twice */
+    CHECK_EQ(g_app.peer_closed, 1);
+    g_now += NET_TCP_TIME_WAIT_MS + 100;
+    net_poll(&g_net, g_now);
+    CHECK_EQ(sock->state, 0);                               /* released without another event */
+    CHECK_EQ(g_app.closed, 1);
+
+    /* Lingering sockets do not keep new connections out: with every socket
+     * lingering, the next client still gets in */
+    fresh();
+    for (int i = 0; i < NET_TCP_SOCKETS; i++) {
+        uint16_t port = (uint16_t)(40020 + i);
+        snd = open_conn(port);
+        tcp_close(&g_net, g_app.sock);
+        send_tcp(port, 1001, snd + 1, ACK | FIN, NULL, 0);
+    }
+    CHECK_EQ(g_app.closed, NET_TCP_SOCKETS);
+    {
+        int lingering = 0;
+        for (int i = 0; i < NET_TCP_SOCKETS; i++) lingering += g_net.tcp[i].state != 0;
+        CHECK_EQ(lingering, NET_TCP_SOCKETS);
+    }
+    snd = open_conn(40050);
+    CHECK(snd != 0);
+    CHECK_EQ(g_app.connected, NET_TCP_SOCKETS + 1);
+    CHECK_EQ(g_app.closed, NET_TCP_SOCKETS);                /* no second report for the old one */
+    send_tcp(40050, 1001, snd, ACK | PSH, "hi", 2);
+    CHECK_EQ(g_app.rx_len, 2);
+
     /* Unacknowledged data is retransmitted, with a growing interval, then given up */
     fresh();
     snd = open_conn(40001);
@@ -825,6 +874,12 @@ static void run_line(int loss, int dup, int delay, size_t bytes, const char *lab
     CHECK(intact);
     CHECK(finished_at != 0);
     CHECK(invariants_hold(&a.net) && invariants_hold(&b.net));
+    /* the sockets are released once their lingering time is over */
+    for (uint32_t ms = 0; ms < NET_TCP_TIME_WAIT_MS + 500; ms += 10) {
+        g_line_now += 10;
+        net_poll(&a.net, g_line_now);
+        net_poll(&b.net, g_line_now);
+    }
     int free_socks = 1;
     for (int i = 0; i < NET_TCP_SOCKETS; i++) {
         if (a.net.tcp[i].state != 0 || b.net.tcp[i].state != 0) free_socks = 0;

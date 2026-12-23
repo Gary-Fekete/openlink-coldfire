@@ -61,12 +61,52 @@
 #define NET_DNS_TTL_MAX_S   3600u
 #endif
 
+/* HTTP server: the longest request including its headers and body, and
+ * the room a handler has for a page it makes up on the spot. (The number
+ * of requests at once, NET_HTTP_CONNS, is set further down.) */
+#ifndef NET_HTTP_REQ_MAX
+#define NET_HTTP_REQ_MAX    512
+#endif
+#ifndef NET_HTTP_SCRATCH
+#define NET_HTTP_SCRATCH    512
+#endif
+/* Refuse requests a web browser was tricked into making (see http.c):
+ * those whose Host header names neither this device's address nor
+ * NET_DHCP_HOSTNAME, and POSTs that come from a page of another site.
+ * Set to 0 if the device is reached under other names, for example
+ * through a port forwarded by a router. */
+#ifndef NET_HTTP_CHECK_ORIGIN
+#define NET_HTTP_CHECK_ORIGIN       1
+#endif
+
+/* A request has to be complete this long after the connection opened; the
+ * client has to take some of the answer at least this often; and the whole
+ * exchange may not take longer than the last */
+#ifndef NET_HTTP_REQUEST_TIMEOUT_MS
+#define NET_HTTP_REQUEST_TIMEOUT_MS 5000u
+#endif
+#ifndef NET_HTTP_SEND_TIMEOUT_MS
+#define NET_HTTP_SEND_TIMEOUT_MS    10000u
+#endif
+#ifndef NET_HTTP_TOTAL_TIMEOUT_MS
+#define NET_HTTP_TOTAL_TIMEOUT_MS   60000u
+#endif
+
 /* TCP connections that can be open at once, and listening ports */
 #ifndef NET_TCP_SOCKETS
 #define NET_TCP_SOCKETS     4
 #endif
 #ifndef NET_TCP_LISTENERS
 #define NET_TCP_LISTENERS   4
+#endif
+
+/* HTTP requests that can be in progress at once. Each uses a TCP
+ * connection. With as many as there are TCP sockets (the default), a
+ * client that finds the server busy is simply kept waiting by TCP until a
+ * socket is free; with fewer, the HTTP server keeps sockets free for other
+ * services and turns the extra client away with a reset. */
+#ifndef NET_HTTP_CONNS
+#define NET_HTTP_CONNS      NET_TCP_SOCKETS
 #endif
 
 /* Per-connection TCP buffers, in bytes. The receive buffer bounds the

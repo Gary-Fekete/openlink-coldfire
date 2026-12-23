@@ -177,6 +177,22 @@ static void tcp_send_seg(struct net *n, struct tcp_sock *s, uint32_t seq, uint8_
              (flags & TH_SYN) ? our_mss() : 0, data, len);
 }
 
+/*
+ * Reset an existing connection from our side. The peer obeys a reset only
+ * at exactly the sequence number it expects next (RFC 5961). That is
+ * snd_max if it has taken everything we sent, and snd_una if it has taken
+ * none of what is in flight, as with a byte sent to probe a closed window;
+ * so a reset is sent at both. Anything in between is inside the peer's
+ * window: it then asks, and the answer to that is a reset it accepts.
+ */
+static void tcp_send_reset(struct net *n, struct tcp_sock *s) {
+    n->stats.tcp_resets_tx++;
+    tcp_emit(n, s->rip, s->lport, s->rport, s->snd_max, s->rcv_nxt, TH_RST | TH_ACK, 0, 0, NULL, 0);
+    if (s->snd_una != s->snd_max) {
+        tcp_emit(n, s->rip, s->lport, s->rport, s->snd_una, s->rcv_nxt, TH_RST | TH_ACK, 0, 0, NULL, 0);
+    }
+}
+
 /* Answer a segment that belongs to no connection */
 static void tcp_reset_reply(struct net *n, ip4_t src, const uint8_t *seg, uint16_t seg_len_seq) {
     uint8_t flags = seg[TCP_FLAGS];
@@ -322,9 +338,7 @@ static void tcp_timeout(struct net *n, struct tcp_sock *s) {
     }
 
     if (++s->retries > NET_TCP_MAX_RETRIES) {
-        n->stats.tcp_resets_tx++;
-        tcp_emit(n, s->rip, s->lport, s->rport, s->snd_max, s->rcv_nxt,
-                 TH_RST | TH_ACK, 0, 0, NULL, 0);
+        tcp_send_reset(n, s);
         tcp_free(n, s, 1);
         return;
     }
@@ -355,9 +369,7 @@ void tcp_poll(struct net *n) {
         if (s->state >= TCP_ESTABLISHED && s->state != TCP_TIME_WAIT &&
             n->now_ms - s->heard_ms >= NET_TCP_IDLE_TIMEOUT_MS) {
             n->stats.tcp_idle_closed++;
-            n->stats.tcp_resets_tx++;
-            tcp_emit(n, s->rip, s->lport, s->rport, s->snd_max, s->rcv_nxt,
-                     TH_RST | TH_ACK, 0, 0, NULL, 0);
+            tcp_send_reset(n, s);
             tcp_free(n, s, 1);
         }
 #endif
@@ -389,6 +401,15 @@ static struct tcp_sock *tcp_alloc(struct net *n) {
             s->reack_ms = n->now_ms - NET_TCP_REACK_MS;  /* the first one is answered */
             s->heard_ms = n->now_ms;
             return s;
+        }
+    }
+    /* None is free. A socket that is only lingering after a finished
+     * connection can be taken: the worst that happens is that a repeated
+     * FIN of the old connection is answered with a reset. */
+    for (int i = 0; i < NET_TCP_SOCKETS; i++) {
+        if (n->tcp[i].state == TCP_TIME_WAIT) {
+            tcp_free(n, &n->tcp[i], 1);
+            return tcp_alloc(n);
         }
     }
     return NULL;
@@ -917,6 +938,14 @@ void tcp_input(struct net *n, ip4_t src, ip4_t dst, const uint8_t *seg, uint16_t
         if (s->state == TCP_CLOSED) return;
     }
     tcp_output(n, s);
+
+    /* Both sides have closed. The socket lingers for a while to answer a
+     * repeated FIN, but that is no business of the application: for it the
+     * connection is over now, and the socket no longer its own. */
+    if (s->state == TCP_TIME_WAIT && (s->flags & TF_APP)) {
+        s->flags &= (uint8_t)~TF_APP;
+        notify(n, s, TCP_EV_CLOSED);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1078,9 +1107,7 @@ void tcp_abort(struct net *n, struct tcp_sock *s) {
         return;
     }
     if (s->state != TCP_SYN_SENT && s->state != TCP_TIME_WAIT) {
-        n->stats.tcp_resets_tx++;
-        tcp_emit(n, s->rip, s->lport, s->rport, s->snd_max, s->rcv_nxt,
-                 TH_RST | TH_ACK, 0, 0, NULL, 0);
+        tcp_send_reset(n, s);
     }
     tcp_free(n, s, 0);
 }

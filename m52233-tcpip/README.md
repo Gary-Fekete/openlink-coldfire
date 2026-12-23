@@ -12,25 +12,27 @@ virtual link and on the board: the board obtained a lease from dnsmasq over
 the cable and kept it renewed, and falls back to its fixed address when no
 server answers. A DNS resolver followed; it is tested against dnsmasq on a
 virtual link and on the board, which looked a name up at the name server it
-had been given by DHCP.
+had been given by DHCP. An HTTP server came last; it is tested with curl and
+Python clients on a virtual link and on the board, which serves a status
+page.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`. Interface in `net.h`, sizes in `net_config.h` |
+| `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`. Interface in `net.h`, sizes in `net_config.h` |
 | `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
-| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`; `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
+| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`; `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
 ## Building and testing
 
 | Command | What it does | Needs |
 |---|---|---|
 | `make test` | Unit tests with address and undefined-behaviour sanitizers | gcc |
-| `make interop` | Runs the stack on a TAP device in a private network namespace and exercises it with `ping` and Python sockets | gcc, no root |
+| `make interop` | Runs the stack on a TAP device in a private network namespace and exercises it with `ping`, Python sockets and HTTP clients (curl, Python) | gcc, no root |
 | `make interop-dhcp` | The DHCP client and the DNS resolver against dnsmasq, the same way; about 80 s | gcc, dnsmasq, no root |
-| `python3 tests/board_test.py <address> [--idle]` | Ping, UDP and TCP echo, many clients and the error-reply limit against a real board | a board on the network, no root |
+| `python3 tests/board_test.py <address> [--idle]` | Ping, UDP and TCP echo, many clients, the error-reply limit and the web server against a real board | a board on the network, no root |
 | `make firmware` | Builds `build/firmware.elf` and `.s19` | `m68k-elf-gcc` |
 | `make flash` | Programs the board | OpenLink ColdFire's `m68k-gdbserver` |
 
@@ -51,7 +53,9 @@ had been given by DHCP.
   and renews the lease at the times the server gives; see "DHCP" below.
 - **DNS resolver:** looks up the IPv4 address of a host name at a name
   server, follows aliases, and remembers answers; see "DNS" below.
-- **Not there yet:** IPv6.
+- **HTTP server:** GET, HEAD and POST, one request per connection, pages
+  of any length; see "HTTP server" below.
+- **Not there yet:** IPv6, TLS.
 
 All state is in one `struct net`; there is no dynamic memory. Headers are
 read and written byte by byte, so the code does not depend on byte order: it
@@ -115,6 +119,67 @@ dns_resolve(&net, "example.com", on_result, NULL);
   long for UDP is a failure), a second name server, search domains, EDNS,
   DNSSEC, and remembering that a name does not exist.
 
+## HTTP server
+
+```c
+static void handler(struct net *n, struct http_conn *c, const struct http_request *req) {
+    if (req->method == HTTP_GET && http_path_is(req, "/")) {
+        http_reply(n, c, 200, "text/html; charset=utf-8", PAGE, sizeof(PAGE) - 1);
+    }
+    /* no reply: the server answers 404 */
+}
+
+http_start(&net, 80, handler);
+```
+
+- **The handler** gets the method (`HTTP_GET` or `HTTP_POST`; HEAD is shown
+  as GET and the server leaves the body out), the path, the query and the
+  body, and answers with `http_reply()` before it returns.
+- **The body of a response** may be any length and is sent as the client
+  takes it. It has to stay valid until then: constant data, or text made up
+  in the request's own buffer (`http_scratch()`, `NET_HTTP_SCRATCH` = 512
+  bytes).
+- **Helpers**, since the firmware has no printf or string library:
+  `http_path_is()`, `http_query_param()` and `http_form_param()` (with
+  %-escapes decoded), and `http_text_begin()`, `http_put()`,
+  `http_put_uint()`, `http_put_ip()` to put text together.
+- **One request per connection:** every response says `Connection: close`.
+  `NET_HTTP_CONNS` requests can be in progress at once (by default as many as
+  there are TCP sockets; further clients are kept waiting by TCP, not turned
+  away).
+- **Limits:** a request, headers and body together, must fit in
+  `NET_HTTP_REQ_MAX` (512) bytes; longer ones get 431 or 413. Lines must end
+  with CR LF. Other methods get 501, chunked request bodies 501, a
+  malformed request 400.
+- **Clients that stall:** a request must be complete within 5 seconds (else
+  408); a client that takes nothing of the response for 10 seconds is
+  dropped; no exchange may take longer than 60 seconds.
+- **Every response** carries `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
+- **Requests a browser was tricked into making are refused with 403**
+  (`NET_HTTP_CHECK_ORIGIN`, on by default): a request whose `Host` header
+  names neither the device's address nor its host name, which is what DNS
+  rebinding looks like, and a POST whose `Origin` header names another
+  site, which is what cross-site request forgery looks like. Requests
+  without those headers, as curl and scripts make them, are not affected.
+  Turn it off if the device is reached under other names, for example
+  through a router's port forward.
+- **Not implemented:** keeping a connection for several requests, chunked
+  bodies, compression, ranges, conditional requests, and TLS. There is no
+  authentication.
+
+Two changes in the TCP layer came with it, because an HTTP server is the
+side that closes first:
+
+- **A closed connection is reported at once.** `TCP_EV_CLOSED` now comes when
+  both sides have closed, not two seconds later when the socket's lingering
+  time is over; and a socket that is only lingering is taken for a new
+  connection when no other is free. Before, three sockets could serve only
+  about one request a second.
+- **A reset reaches a peer whose window is closed.** When the stack drops a
+  connection it now sends the reset at both sequence numbers the peer may be
+  expecting. Before, a client that had stopped reading could miss it.
+
 ## Test results (2026-12-22)
 
 On the PC:
@@ -122,10 +187,13 @@ On the PC:
 | Test | Result |
 |---|---|
 | `make test`, link layer to UDP (`test_net`) | 492 checks, 0 failures; 80,000 malformed frames with no sanitizer report |
-| `make test`, TCP (`test_tcp`) | 258 checks, 0 failures; 300,000 hostile segments against an open connection with no fault |
+| `make test`, TCP (`test_tcp`) | 275 checks, 0 failures; 300,000 hostile segments against an open connection with no fault |
 | `make test`, idle timeout (`test_tcp_idle`) | 13 checks, 0 failures |
 | `make test`, DHCP against a simulated server (`test_dhcp`) | 254 checks, 0 failures; 300,000 damaged replies and 100,000 of pure noise with no fault |
 | `make test`, DNS against a simulated name server (`test_dns`) | 23,844 checks, 0 failures (most are per-iteration checks); 300,000 damaged answers and 100,000 datagrams of noise with no fault; 14 kinds of forged answer ignored |
+| `make test`, HTTP between two instances of the stack (`test_http`) | 483 checks, 0 failures; 39 kinds of bad request refused with the right status; 21 `Host` values and 15 `Host`/`Origin` pairs accepted or refused as they should be; stalled clients timed out; 60,000 damaged requests, every one answered with a well-formed response or dropped cleanly |
+| `make interop`, HTTP with curl | Pages, HEAD, a 100 kB download (checksum matches), a query, POST, and 404, 405 and 501 all as they should be; a foreign `Host` and a cross-site POST refused with 403 |
+| `make interop`, HTTP with Python clients | 300 requests in a row; 12 clients at once fetching 100 kB each, all intact; a request followed by a half-close answered; an unfinished request answered with 408 after 5.0 s; a TLS handshake on the port answered with an error |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
 | `make interop-dhcp`, DHCP against dnsmasq 2.93 | Address, mask, router, name server and lease taken as given; fallback address in use before the server started and gone afterwards; ping, UDP and TCP on the leased address; lease renewed after 60 s; no refusals in the server's log |
 | TCP echo between two stacks over a line with up to 30% loss, duplicates and reordering | 50 kB intact in every one of 26 runs |
@@ -147,9 +215,13 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | `board_test.py --idle` on the leased address | All passed |
 | Lease renewal on the board | Renewed 4 times in 260 s (every 55 to 60 s, as the server asked); address kept throughout |
 | Name look-up on the board (dnsmasq as DHCP and name server on the cable) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
+| Web server on the board (`board_test.py`) | Status page (984 bytes) and HEAD correct; JSON status parses; LED switched on and off by POST; 15 refusals as they should be, among them a foreign `Host` and a cross-site POST (which left the LED alone); 200 requests in a row in 0.4 s; 12 clients at once all served (3 sockets) in 2.5 s; unfinished request answered with 408 after 5.0 s; still serving afterwards |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
-Not tested: on the board, a name that does not exist, an alias, or a name
+Not tested: on the board, a response longer than one segment (its largest
+page is 984 bytes; long responses are tested on the PC build), and the page
+in a real browser (it was fetched with Python only); on the board, a name
+that does not exist, an alias, or a name
 server that does not answer (PC build only); a name server on the internet
 or one that answers slowly; a
 renewal refused by a real server (simulated server only); a network with
@@ -172,6 +244,8 @@ is to remove the known ways in, and to test each defence.
 | Acknowledgement storm between two ends | Out-of-window empty segments are answered at most every 200 ms | Found by the lossy-line test, then fixed |
 | Using the board to bounce traffic at a victim | ICMP errors and TCP resets limited to 10 a second; broadcast pings not answered; the UDP echo service ignores well-known source ports | Yes, also on the board |
 | Occupying all sockets by connecting and going silent | Idle timeout (60 s in the firmware) | Yes, also on the board |
+| Malformed, oversized or never-ending HTTP requests | Fixed buffers with every length checked; 400, 413, 431 or 408; time limits on the request, on the response and on the whole exchange | 60,000 damaged requests under sanitizers; time-outs also on the board |
+| A web page elsewhere using a visitor's browser against the device (DNS rebinding, cross-site POST, framing) | `Host` and `Origin` checked, framing forbidden | Yes, also on the board |
 | Fragment, option and same-source-as-destination tricks | Fragments are dropped, options ignored, packets from our own or a broadcast address dropped | Yes |
 
 What it does not protect against:
@@ -188,6 +262,19 @@ What it does not protect against:
   The client only checks that a reply matches its own request (an
   unpredictable transaction number and its MAC address), which stops
   forgeries from outside the network segment, not from a machine on it.
+- **The web server is open to every device on the network.** It has no
+  password and no encryption: any program that can reach port 80 can read
+  the status and switch the LED, and anyone who can see the traffic can
+  read it. What it does refuse are requests a web browser was tricked into
+  making by a page from elsewhere (see "HTTP server"). TLS is not there, and
+  would be a tight fit in 32 kB of RAM; if the device is to be reached from
+  outside a trusted network, put it behind something that does the
+  encryption and the log-in. Do not put anything that matters behind it as
+  it is.
+- **The web server can be kept busy.** A device on the network that opens
+  connections and stalls can occupy all three sockets for up to five
+  seconds at a time, again and again; the time limits bound that, they do
+  not prevent it.
 - **Forged DNS answers from a machine that sees the query.** Plain DNS has
   no authentication. The query number and port keep out forgeries from
   machines that cannot see the query; anyone on the path, and the name
@@ -215,13 +302,19 @@ independent review.
 - **Name look-up:** as a demonstration, after each DHCP lease the firmware
   looks up `coldfire-test.lan` (`DEMO_LOOKUP_NAME`; remove the definition to
   leave it out) and stores the result in `g_main`.
-- **Services:** ping, UDP echo on port 7, TCP echo on port 7.
-- **LEDs:** 0 blinks while the main loop runs, 1 shows the link, 2 and 3
-  toggle on received and transmitted frames.
+- **Services:** ping, UDP echo on port 7, TCP echo on port 7, and a web
+  server on port 80: a status page at `/` that refreshes itself, the same
+  figures as JSON at `/api/status`, and `POST /api/led` with `on=0` or
+  `on=1` to switch LED 3.
+- **LEDs:** 0 blinks while the main loop runs, 1 shows the link, 2 toggles
+  on every frame received or sent, 3 is switched from the web page.
 - **Polled, no interrupts.** Time comes from PIT0 read as a free-running
   counter.
-- **Size:** 20.2 kB of flash, 19.7 kB of the 32 kB RAM (three TCP connections).
-  The largest twelve stack frames add up to 828 bytes of the 2 kB reserved.
+- **Size:** 27.9 kB of flash, 23.7 kB of the 32 kB RAM (three TCP
+  connections, three HTTP requests at once), plus 2 kB reserved for the
+  stack. The build writes each function's stack frame size to
+  `build/*.su`; the deepest path, a web request answered from inside the
+  receive path, adds up to roughly 1 kB.
 - **Flash configuration field:** `startup.S` places explicit zero words at
   0x400 to 0x417 and code after them. Never let code occupy that range: the
   value 0x4AC8 at 0x416 secures the chip and disables the debug port.

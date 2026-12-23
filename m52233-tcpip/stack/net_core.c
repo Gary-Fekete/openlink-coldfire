@@ -129,6 +129,7 @@ void net_poll(struct net *n, uint32_t now_ms) {
     tcp_poll(n);
     dhcp_poll(n);
     dns_poll(n);
+    http_poll(n);
 }
 
 /* ------------------------------------------------------------------ */
