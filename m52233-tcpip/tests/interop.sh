@@ -232,6 +232,62 @@ PY
 
 wait $STACK
 cat build/interop-stack.log
+
+echo "--- HTTP with a password, and a client from another network"
+# The stack again, this time with a password on its web server and with us
+# as its router, so that it can answer a client that is not on its subnet.
+# That client is this machine under a second address, 172.16.5.1.
+ip addr add 172.16.5.1/24 dev tap0
+HTTP_USER=admin HTTP_PASSWORD='pass-Word:123' GATEWAY=10.99.0.1 \
+    ./build/tap_stack tap0 10.99.0.2 255.255.255.0 14 > build/interop-stack2.log 2>&1 &
+STACK=$!
+sleep 0.5
+if command -v curl >/dev/null; then
+    check "no password" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' $B/)" "401"
+    check "asks the browser for one" "$(curl -s -m 5 -I $B/ | tr -d '\r' | grep -i '^www-authenticate')" 'WWW-Authenticate: Basic realm="device", charset="UTF-8"'
+    check "right password" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{size_download}' -u 'admin:pass-Word:123' $B/)" "200 141"
+    check "right password, POST" "$(curl -s -m 5 -u 'admin:pass-Word:123' -d posted $B/api/echo)" "posted"
+    check "wrong password" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -u 'admin:pass-Word:124' $B/)" "401"
+    check "right password straight after a wrong one" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -u 'admin:pass-Word:123' $B/)" "429"
+    sleep 1.2
+    check "right password a second later" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -u 'admin:pass-Word:123' $B/)" "200"
+    check "wrong user" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -u 'root:pass-Word:123' $B/)" "401"
+    sleep 1.2
+    # from the other network: ping gets through (the router works), the web server does not answer
+    check "ping from another network" "$(ping -c 2 -i 0.2 -W 1 -q -I 172.16.5.1 10.99.0.2 | grep -o '[0-9]* received')" "2 received"
+    # curl reports the reset as a failure to send (55) or to receive (56), depending on timing
+    check "web page from another network" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' --interface 172.16.5.1 -u 'admin:pass-Word:123' $B/; case $? in 55|56) echo ' connection reset';; *) echo " exit $?";; esac)" "000 connection reset"
+    check "web page from the local network" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -u 'admin:pass-Word:123' $B/)" "200"
+fi
+python3 -I - <<'PY' || fail=1
+import sys, time, urllib.request, urllib.error
+bad = 0
+# the way a browser does it: ask, be asked for a password, ask again with it
+mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+mgr.add_password(None, "http://10.99.0.2/", "admin", "pass-Word:123")
+opener = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(mgr))
+try:
+    body = opener.open("http://10.99.0.2/api/add?a=20&b=22", timeout=5).read()
+    print("  challenge, then the password, as a browser does: %s" % ("answered" if body == b"42\n" else "WRONG answer %r" % body))
+    if body != b"42\n": bad += 1
+except Exception as e:
+    print("  challenge, then the password: failed with %s" % e); bad += 1
+# twenty wrong guesses as fast as they go: how many are even looked at?
+looked = held = 0
+t0 = time.time()
+for i in range(20):
+    req = urllib.request.Request("http://10.99.0.2/", headers={"Authorization": "Basic Z3Vlc3M6Z3Vlc3M="})
+    try:
+        urllib.request.urlopen(req, timeout=5)
+    except urllib.error.HTTPError as e:
+        if e.code == 401: looked += 1
+        elif e.code == 429: held += 1
+print("  20 wrong guesses in %.2f s: %d looked at, %d refused unread" % (time.time() - t0, looked, held))
+if looked != 1 or held != 19: bad += 1
+sys.exit(1 if bad else 0)
+PY
+wait $STACK
+grep "^http:" build/interop-stack2.log
 ip -s link show tap0 | sed -n '3,6p' | tr -s ' ' | tr '\n' ' '; echo
 [ $fail = 0 ] && echo "INTEROP: all passed" || echo "INTEROP: FAILED"
 exit $fail

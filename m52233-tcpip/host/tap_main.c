@@ -10,7 +10,9 @@
  *
  * Environment: RESOLVE="name1 name2 ..." looks those names up, one after
  * the other, once there is an address, and prints the results. DNS_SERVER
- * sets the name server (otherwise the one from DHCP is used).
+ * sets the name server (otherwise the one from DHCP is used). GATEWAY sets
+ * the router for a fixed address. HTTP_USER and HTTP_PASSWORD protect the
+ * web server with a password.
  *
  * Services: UDP echo on port 7, TCP echo on port 7, HTTP on port 80
  * (pages "/", "/big", "/api/status", "/api/add?a=1&b=2" and POST "/api/echo").
@@ -261,7 +263,11 @@ int main(int argc, char **argv) {
             return 1;
         }
     } else {
-        net_set_ip4(&net, parse_ip(argv[2]), parse_ip(argv[3]), IP4_ANY);
+        net_set_ip4(&net, parse_ip(argv[2]), parse_ip(argv[3]),
+                    getenv("GATEWAY") ? parse_ip(getenv("GATEWAY")) : IP4_ANY);
+    }
+    if (getenv("HTTP_PASSWORD")) {
+        http_set_password(&net, getenv("HTTP_USER") ? getenv("HTTP_USER") : "admin", getenv("HTTP_PASSWORD"));
     }
     if (getenv("DNS_SERVER")) {
         dns_set_server(&net, parse_ip(getenv("DNS_SERVER")));
@@ -297,6 +303,9 @@ int main(int argc, char **argv) {
     printf("http: %u requests, %u refused as bad, %u timed out, %u turned away\n",
            (unsigned)net.http.requests, (unsigned)net.http.bad_requests, (unsigned)net.http.timeouts,
            (unsigned)net.http.refused);
+    printf("http: %u forbidden, %u from outside the subnet, %u asked for a password, %u wrong passwords, "
+           "%u held off\n", (unsigned)net.http.forbidden, (unsigned)net.http.not_local,
+           (unsigned)net.http.unauthorized, (unsigned)net.http.wrong_password, (unsigned)net.http.held_off);
     if (net.dns.sent) {
         printf("dns: %u queries sent, %u answered, %u failed, %u timed out, %u ignored, %u from the cache\n",
                (unsigned)net.dns.sent, (unsigned)net.dns.answered, (unsigned)net.dns.failed,

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Exercise the firmware on a real board over the network.
 
-usage: python3 tests/board_test.py <board-address> [--idle]
+usage: python3 tests/board_test.py <board-address> [--idle] [--user NAME --password PASSWORD]
 
 Tests ping, the UDP and TCP echo services (port 7), closed ports, many
 clients at once, the limit on error replies and the web server (port 80:
 the status page, the JSON status, the LED switch, refused requests, many
 requests in a row and at once). With --idle it also checks
 that silent connections are reset after the firmware's 60 s idle timeout
-(takes about 70 s). Needs no root. Exit status 0 if everything passed.
+(takes about 70 s). If the firmware was built with a web password, give it
+with --user and --password (or in the environment as WEB_USER and
+WEB_PASSWORD); the password checks are then made as well. Needs no root.
+Exit status 0 if everything passed.
 """
+import base64
 import http.client
 import json
 import os
@@ -21,19 +25,29 @@ import threading
 import time
 
 
-def http_tests(host):
+def http_tests(host, user, password):
     """The firmware's web server. Returns the number of problems."""
     bad = 0
+    login = {}
+    if password is not None:
+        login = {"Authorization": "Basic " + base64.b64encode(("%s:%s" % (user, password)).encode()).decode()}
 
-    def request(method, path, body=None, headers=None):
+    def request(method, path, body=None, headers=None, auth=True):
         c = http.client.HTTPConnection(host, 80, timeout=5)
-        c.request(method, path, body=body, headers=headers or {})
+        headers = dict(headers or {})
+        if auth:
+            headers.update(login)
+        c.request(method, path, body=body, headers=headers)
         r = c.getresponse()
         data = r.read()
         c.close()
         return r, data
 
     def raw(data, timeout=10):
+        # requests written out by hand: the log-in goes in after the first line
+        if login and b"\r\n" in data:
+            line, rest = data.split(b"\r\n", 1)
+            data = line + b"\r\nAuthorization: " + login["Authorization"].encode() + b"\r\n" + rest
         s = socket.create_connection((host, 80), timeout=timeout)
         s.sendall(data)
         got = b""
@@ -47,6 +61,37 @@ def http_tests(host):
             pass
         s.close()
         return got
+
+    # ---- the password, if the firmware has one
+    r, data = request("GET", "/", auth=False)
+    protected = r.status == 401
+    if protected and password is None:
+        print("HTTP: the web server asks for a password; give --user and --password to test it")
+        return 1
+    if not protected and password is not None:
+        print("HTTP: a password was given but the web server does not ask for one")
+        bad += 1
+    if protected:
+        challenge = r.getheader("WWW-Authenticate", "")
+        wrong = {"Authorization": "Basic " + base64.b64encode(("%s:%s" % (user, password + "x")).encode()).decode()}
+        steps = [
+            ("no password", r.status, 401),
+            ("browser is asked for one", challenge.startswith("Basic realm="), True),
+            ("no password, POST", request("POST", "/api/led", body="on=1", auth=False)[0].status, 401),
+            ("right password", request("GET", "/")[0].status, 200),
+            ("wrong password", request("GET", "/", headers=wrong, auth=False)[0].status, 401),
+            ("right password straight after a wrong one", request("GET", "/")[0].status, 429),
+        ]
+        time.sleep(1.3)
+        steps.append(("right password a second later", request("GET", "/")[0].status, 200))
+        r2, data2 = request("GET", "/api/status")
+        steps.append(("LED untouched by the POST without password", json.loads(data2).get("led3") if r2.status == 200 else None, 0))
+        wrong_steps = [x for x in steps if x[1] != x[2]]
+        print("HTTP password: %d of %d as expected%s" % (len(steps) - len(wrong_steps), len(steps),
+                                                         "" if not wrong_steps else "; wrong: %r" % wrong_steps))
+        bad += len(wrong_steps)
+    else:
+        print("HTTP password: none set in this firmware")
 
     r, page = request("GET", "/")
     ok = (r.status == 200 and r.getheader("Content-Type", "").startswith("text/html")
@@ -168,6 +213,13 @@ def main():
         return 2
     host = sys.argv[1]
     idle = "--idle" in sys.argv[2:]
+    user = os.environ.get("WEB_USER", "admin")
+    password = os.environ.get("WEB_PASSWORD")
+    args = sys.argv[2:]
+    if "--user" in args:
+        user = args[args.index("--user") + 1]
+    if "--password" in args:
+        password = args[args.index("--password") + 1]
     bad = 0
 
     # ---- ping
@@ -345,7 +397,7 @@ def main():
     except OSError:
         has_http = False
     if has_http:
-        bad += http_tests(host)
+        bad += http_tests(host, user, password)
     else:
         print("HTTP: nothing answers on port 80; skipped")
 

@@ -23,8 +23,10 @@
  *    make them, are not affected.
  *  - Every response forbids being shown in a frame, so that the device's
  *    buttons cannot be put under a visitor's mouse by another page.
- * None of this is authentication: a program on the network can still make
- * any request it likes.
+ * Against other devices on the network there is a password, if one is
+ * set (http_set_password), and wrong guesses are slowed down. Clients that
+ * are not on the device's own subnet are not served at all
+ * (NET_HTTP_LOCAL_ONLY). Nothing is encrypted.
  *
  * Not implemented: keeping a connection for several requests, chunked
  * request bodies, compression, ranges, conditional requests, TLS.
@@ -209,6 +211,8 @@ static const char *reason(uint16_t status) {
         case 204: return "No Content";
         case 303: return "See Other";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 429: return "Too Many Requests";
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
@@ -274,6 +278,9 @@ void http_reply(struct net *n, struct http_conn *c, uint16_t status, const char 
     http_put(&t, type ? type : "application/octet-stream");
     http_put(&t, "\r\nContent-Length: ");
     http_put_uint(&t, len);
+    if (c->challenge) {
+        http_put(&t, "\r\nWWW-Authenticate: Basic realm=\"" NET_HTTP_REALM "\", charset=\"UTF-8\"");
+    }
     http_put(&t, "\r\nConnection: close\r\nCache-Control: no-store\r\n"
                  "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\r\n");
     if (t.truncated) {
@@ -304,7 +311,9 @@ static void http_error(struct net *n, struct http_conn *c, uint16_t status) {
 
     if (status == 403) {
         n->http.forbidden++;
-    } else {
+    } else if (status == 401) {
+        c->challenge = 1;               /* tell the browser to ask for the password */
+    } else if (status != 429) {
         n->http.bad_requests++;
     }
     http_text_begin(&t, c->scratch, sizeof(c->scratch));
@@ -327,6 +336,181 @@ static int head_end(const struct http_conn *c) {
         }
     }
     return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Password                                                            */
+/* ------------------------------------------------------------------ */
+
+#define AUTH_MAX        96      /* longest "user:password" taken */
+#define AUTH_WAIT_MS    1000u   /* after the first wrong password; doubles */
+#define AUTH_WAIT_MAX   6       /* ... up to 1000 << 6 = 64 s */
+#define AUTH_FORGET_MS  120000u /* an address that has kept quiet this long starts afresh */
+
+static int base64_value(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+/* Decode base64. Returns the number of bytes, or -1 if it is not valid
+ * base64 or does not fit in out. */
+static int base64_decode(const char *in, uint16_t len, uint8_t *out, uint16_t size) {
+    uint32_t bits = 0;
+    int count = 0, o = 0;
+
+    while (len > 0 && in[len - 1] == '=') {
+        len--;                          /* padding carries nothing */
+    }
+    for (uint16_t i = 0; i < len; i++) {
+        int v = base64_value(in[i]);
+        if (v < 0) {
+            return -1;
+        }
+        bits = (bits << 6) | (uint32_t)v;
+        if (++count == 4) {
+            if (o + 3 > size) return -1;
+            out[o++] = (uint8_t)(bits >> 16);
+            out[o++] = (uint8_t)(bits >> 8);
+            out[o++] = (uint8_t)bits;
+            bits = 0;
+            count = 0;
+        }
+    }
+    if (count == 1) {
+        return -1;                      /* six bits do not make a byte */
+    }
+    if (count == 2) {
+        if (o + 1 > size) return -1;
+        out[o++] = (uint8_t)(bits >> 4);
+    } else if (count == 3) {
+        if (o + 2 > size) return -1;
+        out[o++] = (uint8_t)(bits >> 10);
+        out[o++] = (uint8_t)(bits >> 2);
+    }
+    return o;
+}
+
+/* 1 if the value of an Authorization header gives our user and password.
+ * The comparison takes the same time whatever is wrong and wherever. */
+static int credentials_match(const struct net *n, const char *value, uint16_t len) {
+    uint8_t given[AUTH_MAX];
+    uint16_t i = 0;
+
+    if (len < 6 || !is_word(value, 5, "basic") || value[5] != ' ') {
+        return 0;
+    }
+    i = 6;
+    while (i < len && value[i] == ' ') {
+        i++;
+    }
+    int glen = base64_decode(value + i, (uint16_t)(len - i), given, sizeof(given));
+    if (glen < 0) {
+        return 0;
+    }
+
+    const char *user = n->http.user, *pass = n->http.password;
+    uint16_t ulen = 0, plen = 0;
+    while (user[ulen]) ulen++;
+    while (pass[plen]) plen++;
+
+    uint32_t want_len = (uint32_t)ulen + 1u + plen;
+    uint8_t diff = (uint8_t)((uint32_t)glen != want_len);
+    for (uint32_t k = 0; k < (uint32_t)glen; k++) {
+        uint8_t want = 0;
+        if (k < ulen) {
+            want = (uint8_t)user[k];
+        } else if (k == ulen) {
+            want = ':';
+        } else if (k < want_len) {
+            want = (uint8_t)pass[k - ulen - 1u];
+        }
+        diff |= (uint8_t)(given[k] ^ want);
+    }
+    return diff == 0;
+}
+
+static struct http_auth_track *track_find(struct net *n, ip4_t ip) {
+    for (int i = 0; i < NET_HTTP_AUTH_TRACK; i++) {
+        struct http_auth_track *t = &n->http.track[i];
+        if (t->ip == ip && ip != IP4_ANY) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+/* Note a wrong password from ip, and make it wait longer each time */
+static void track_failure(struct net *n, ip4_t ip) {
+    struct http_auth_track *t = track_find(n, ip);
+
+    if (!t) {
+        /* A free place, else that of the address whose wait ends first */
+        t = &n->http.track[0];
+        for (int i = 0; i < NET_HTTP_AUTH_TRACK; i++) {
+            struct http_auth_track *c = &n->http.track[i];
+            if (c->ip == IP4_ANY) {
+                t = c;
+                break;
+            }
+            if ((int32_t)(c->until_ms - t->until_ms) < 0) {
+                t = c;
+            }
+        }
+        if (t->ip != IP4_ANY) {
+            /* The table is full of addresses guessing: somebody is using
+             * many. Whoever is not in the table waits a little as well,
+             * so that changing address does not buy more guesses. */
+            n->http.others_until_ms = n->now_ms + AUTH_WAIT_MS;
+            n->http.others_wait = 1;
+        }
+        t->ip = ip;
+        t->fails = 0;
+    }
+    if (t->fails <= AUTH_WAIT_MAX) {
+        t->fails++;
+    }
+    t->until_ms = n->now_ms + (AUTH_WAIT_MS << (t->fails - 1));
+}
+
+/*
+ * Decide about a request when a password is set. value is the content of
+ * its Authorization header (len 0 if it has none). Returns 0 if it may
+ * pass, else the status to answer with.
+ */
+static int http_authorise(struct net *n, ip4_t ip, const char *value, uint16_t len) {
+    struct http_auth_track *t = track_find(n, ip);
+
+    if (len == 0) {
+        n->http.unauthorized++;
+        return 401;                     /* no attempt made: ask, at no cost */
+    }
+    /* An address that guessed wrong has to wait; its attempts are not
+     * even looked at meanwhile, right or wrong */
+    if (t && (int32_t)(n->now_ms - t->until_ms) < 0) {
+        n->http.held_off++;
+        return 429;
+    }
+    if (!t && n->http.others_wait) {
+        if ((int32_t)(n->now_ms - n->http.others_until_ms) < 0) {
+            n->http.held_off++;
+            return 429;
+        }
+        n->http.others_wait = 0;
+    }
+
+    if (credentials_match(n, value, len)) {
+        if (t) {
+            t->ip = IP4_ANY;            /* forgiven */
+        }
+        return 0;
+    }
+    n->http.wrong_password++;
+    track_failure(n, ip);
+    return 401;
 }
 
 #if NET_HTTP_CHECK_ORIGIN
@@ -448,7 +632,8 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
     uint32_t content_length = 0;
     int have_length = 0;
     uint16_t host_at = 0, host_len = 0, origin_at = 0, origin_len = 0;
-    int have_host = 0, have_origin = 0;
+    uint16_t auth_at = 0, auth_len = 0;
+    int have_host = 0, have_origin = 0, have_auth = 0;
     uint16_t pos = (uint16_t)(line_end + 2);
     while (pos < (uint16_t)end + 2u) {
         uint16_t eol = pos;
@@ -506,6 +691,13 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
             have_origin = 1;
             origin_at = v;
             origin_len = (uint16_t)(vend - v);
+        } else if (is_word(r + pos, (uint16_t)(colon - pos), "authorization")) {
+            if (have_auth) {
+                return 400;
+            }
+            have_auth = 1;
+            auth_at = v;
+            auth_len = (uint16_t)(vend - v);
         }
         pos = (uint16_t)(eol + 2);
     }
@@ -532,6 +724,14 @@ static int http_parse(struct net *n, struct http_conn *c, struct http_request *r
     (void)n;
     (void)host_at; (void)host_len; (void)origin_at; (void)origin_len;
 #endif
+
+    /* ---- Password, if one is set ---- */
+    if (n->http.password) {
+        int status = http_authorise(n, c->sock->rip, r + auth_at, auth_len);
+        if (status != 0) {
+            return status;
+        }
+    }
 
     /* ---- Body ---- */
     uint32_t body_at = (uint32_t)end + 4u;
@@ -587,6 +787,15 @@ static void http_event(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
     struct http_conn *c = s->user;
 
     if (ev == TCP_EV_CONNECTED) {
+#if NET_HTTP_LOCAL_ONLY
+        /* Not from our own subnet: not served */
+        if (((s->rip ^ n->ip) & n->netmask) != 0) {
+            n->http.not_local++;
+            s->user = NULL;
+            tcp_abort(n, s);
+            return;
+        }
+#endif
         c = NULL;
         for (int i = 0; i < NET_HTTP_CONNS; i++) {
             if (n->http.conn[i].state == HC_FREE) {
@@ -604,6 +813,7 @@ static void http_event(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
         c->sock = s;
         c->head_only = 0;
         c->replied = 0;
+        c->challenge = 0;
         c->req_len = 0;
         c->head_len = c->head_sent = 0;
         c->body = NULL;
@@ -653,6 +863,13 @@ void http_poll(struct net *n) {
     if (n->http.port == 0) {
         return;
     }
+    /* An address that has not guessed for a good while starts afresh */
+    for (int i = 0; i < NET_HTTP_AUTH_TRACK; i++) {
+        struct http_auth_track *t = &n->http.track[i];
+        if (t->ip != IP4_ANY && (int32_t)(n->now_ms - t->until_ms) >= (int32_t)AUTH_FORGET_MS) {
+            t->ip = IP4_ANY;
+        }
+    }
     for (int i = 0; i < NET_HTTP_CONNS; i++) {
         struct http_conn *c = &n->http.conn[i];
         if (c->state == HC_FREE) {
@@ -684,6 +901,15 @@ int http_start(struct net *n, uint16_t port, http_handler_fn handler) {
     n->http.port = port;
     n->http.handler = handler;
     return 0;
+}
+
+void http_set_password(struct net *n, const char *user, const char *password) {
+    n->http.user = (password && user) ? user : "";
+    n->http.password = password;
+    for (int i = 0; i < NET_HTTP_AUTH_TRACK; i++) {
+        n->http.track[i].ip = IP4_ANY;
+    }
+    n->http.others_wait = 0;
 }
 
 void http_stop(struct net *n) {

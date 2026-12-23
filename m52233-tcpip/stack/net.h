@@ -311,6 +311,7 @@ struct http_conn {
     uint8_t state;          /* 0 = free */
     uint8_t head_only;      /* a HEAD request: send no body */
     uint8_t replied;
+    uint8_t challenge;      /* the response asks for a password */
     struct tcp_sock *sock;
     uint32_t started_ms;    /* when the connection opened */
     uint32_t progress_ms;   /* when the client last took some of the response */
@@ -327,12 +328,28 @@ struct http_conn {
  * before it returns; if it does not, the client gets "404 Not Found". */
 typedef void (*http_handler_fn)(struct net *n, struct http_conn *c, const struct http_request *req);
 
+/* An address that gave a wrong password, and until when it has to wait */
+struct http_auth_track {
+    ip4_t ip;               /* IP4_ANY = free */
+    uint8_t fails;          /* wrong passwords in a row */
+    uint32_t until_ms;      /* no further attempt is looked at before this */
+};
+
 struct http_server {
     uint16_t port;          /* 0 = not running */
     http_handler_fn handler;
+    const char *user;       /* NULL = no password needed */
+    const char *password;
+    struct http_auth_track track[NET_HTTP_AUTH_TRACK];
+    uint32_t others_until_ms;   /* addresses not in the table wait until this */
+    uint8_t others_wait;
     struct http_conn conn[NET_HTTP_CONNS];
     /* Counters */
     uint32_t requests, bad_requests, timeouts, refused, forbidden;
+    uint32_t not_local;     /* connections from outside the subnet, reset */
+    uint32_t unauthorized;  /* requests without a password, asked for one */
+    uint32_t wrong_password;
+    uint32_t held_off;      /* requests refused unread while an address had to wait */
 };
 
 /* Text put together piece by piece in a fixed buffer, for platforms with
@@ -592,6 +609,22 @@ int http_start(struct net *n, uint16_t port, http_handler_fn handler);
 
 /* Stop serving and drop the requests in progress */
 void http_stop(struct net *n);
+
+/*
+ * Ask for a user name and password on every request (HTTP "Basic"
+ * authentication: the browser shows a log-in box). The handler then sees
+ * only requests that gave them. The two strings are not copied and must
+ * stay valid; a NULL password switches the protection off.
+ *
+ * An address that gives a wrong password has to wait before its next
+ * attempt is looked at: one second, doubling with each further wrong one
+ * up to a minute.
+ *
+ * Without encryption the password crosses the network readable to anyone
+ * who can see the traffic. It keeps out other devices on the network; it
+ * does not keep out an eavesdropper.
+ */
+void http_set_password(struct net *n, const char *user, const char *password);
 
 /*
  * Answer the request. body must stay valid and unchanged until it has

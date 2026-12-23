@@ -4,8 +4,10 @@
  * Services: answers ping; UDP echo on port 7; TCP echo on port 7; a web
  * server on port 80 with a status page ("/"), the same figures as JSON
  * ("/api/status") and a switch for LED 3 (POST "/api/led", on=0 or 1).
- * The web server has no password: anyone who can reach the board can read
- * the status and switch the LED.
+ * The web server asks for a user name and password if the firmware was
+ * built with one (make firmware WEB_PASSWORD=..., see the Makefile); without
+ * one, anyone who can reach the board can read the status and switch the
+ * LED. It serves only clients on the board's own subnet.
  *
  * Address: asked of a DHCP server when the Ethernet link comes up. If
  * none has answered after DHCP_FALLBACK_MS, the fixed address below is
@@ -241,6 +243,9 @@ int main(void) {
     udp_bind(&g_net, 7, udp_echo, 0);
     tcp_listen(&g_net, 7, tcp_echo, 0);
     http_start(&g_net, 80, web_handler);
+#ifdef WEB_PASSWORD
+    http_set_password(&g_net, WEB_USER, WEB_PASSWORD);
+#endif
 
     fec_init(&MAC);
 

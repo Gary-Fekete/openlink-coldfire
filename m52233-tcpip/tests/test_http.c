@@ -664,6 +664,314 @@ static void test_cross_site(void) {
     CHECK_EQ(r.status, 0);                  /* nobody at the old address */
 }
 
+/* ---- helpers for the password tests ---- */
+
+/* Base64, written independently of the stack's decoder */
+static void b64(const char *in, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t len = strlen(in), o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned v = (unsigned char)in[i] << 16;
+        if (i + 1 < len) v |= (unsigned char)in[i + 1] << 8;
+        if (i + 2 < len) v |= (unsigned char)in[i + 2];
+        out[o++] = tbl[v >> 18];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = i + 1 < len ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < len ? tbl[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+
+/* GET / with the given user:password (NULL: no Authorization header) */
+static struct response get_as(const char *credentials) {
+    static char req[1500], enc[1000];      /* room for the over-long credentials below */
+    if (credentials) {
+        b64(credentials, enc);
+        snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: 192.168.50.2\r\nAuthorization: Basic %s\r\n\r\n", enc);
+    } else {
+        snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: 192.168.50.2\r\n\r\n");
+    }
+    return fetch(req);
+}
+
+/* GET / with a literal Authorization header value */
+static struct response get_with_header(const char *value) {
+    static char req[1200];
+    snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nAuthorization: %s\r\n\r\n", value);
+    return fetch(req);
+}
+
+/* Give the client another address (it keeps its MAC address) */
+static void client_address(ip4_t ip) {
+    net_set_ip4(&g_cli, ip, IP_MASK, IP4_ANY);
+    wire_settle();
+}
+
+#define USER "admin"
+#define PASS "s3cret-Pass"
+#define GOOD USER ":" PASS
+
+static void test_password(void) {
+    printf("http: password\n");
+    struct response r;
+    int calls;
+
+    fresh();
+    http_set_password(&g_srv, USER, PASS);
+
+    /* Without a password: asked for one, in the way browsers understand */
+    calls = g_handler_calls;
+    r = get_as(NULL);
+    CHECK_EQ(r.status, 401);
+    CHECK(r.well_formed && r.connection_close);
+    CHECK(body_is(&r, "401 Unauthorized\n"));
+    CHECK(strstr((const char *)g_c[0].in, "\r\nWWW-Authenticate: Basic realm=\"" NET_HTTP_REALM "\", charset=\"UTF-8\"\r\n") != NULL);
+    CHECK_EQ(g_handler_calls, calls);
+    CHECK_EQ(g_srv.http.unauthorized, 1);
+    r = fetch("HEAD / HTTP/1.1\r\n\r\n");
+    CHECK_EQ(r.status, 401);
+    CHECK_EQ(r.body_len, 0);
+    r = fetch("POST /echo HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi");
+    CHECK_EQ(r.status, 401);
+    r = fetch("GET /nothing HTTP/1.1\r\n\r\n");      /* not even which pages exist is told */
+    CHECK_EQ(r.status, 401);
+    CHECK_EQ(g_handler_calls, calls);
+    /* asking costs nothing: the right password works straight afterwards */
+
+    /* With it */
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 200);
+    CHECK(body_is(&r, PAGE_ROOT));
+    CHECK(strstr((const char *)g_c[0].in, "WWW-Authenticate") == NULL);
+    CHECK_EQ(g_handler_calls, calls + 1);
+    {   /* the scheme in any case, several spaces, and no padding */
+        char enc[64], value[100];
+        b64(GOOD, enc);
+        snprintf(value, sizeof(value), "basic    %s", enc);
+        r = get_with_header(value);
+        CHECK_EQ(r.status, 200);
+        snprintf(value, sizeof(value), "BASIC %s", enc);
+        while (value[strlen(value) - 1] == '=') value[strlen(value) - 1] = 0;
+        r = get_with_header(value);
+        CHECK_EQ(r.status, 200);
+    }
+
+    /* Everything that is not exactly the user and the password is refused.
+     * (The table of addresses is cleared before each, so that none has to wait.) */
+    static const char *wrong[] = {
+        "admin:wrong", "admin:", ":" PASS, "admin", "", ":", "admin:s3cret-Pas", "admin:s3cret-Pass1",
+        "admin:s3cret-pass", "Admin:" PASS, "admin :" PASS, "admin: " PASS, "admin:" PASS " ",
+        "root:" PASS, "admi:n" PASS, "admin:" PASS ":" PASS, "admin:" PASS "\n", PASS ":admin",
+        "admin:s3cret-PasT", "bdmin:" PASS,
+    };
+    for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+        http_set_password(&g_srv, USER, PASS);
+        calls = g_handler_calls;
+        r = get_as(wrong[i]);
+        if (r.status != 401) printf("  credentials \"%s\"\n", wrong[i]);
+        CHECK_EQ(r.status, 401);
+        CHECK_EQ(g_handler_calls, calls);
+    }
+    static const char *bad_headers[] = {
+        "Basic", "Basic ", "Basic !!!!", "Basic YWRtaW46czNjcmV0LVBhc3M*", "Basic Y", "Basic =", "Basic ====",
+        "Bearer YWRtaW46czNjcmV0LVBhc3M=", "Digest username=\"admin\"", "YWRtaW46czNjcmV0LVBhc3M=",
+        "Basic,YWRtaW46czNjcmV0LVBhc3M=", "BasicYWRtaW46czNjcmV0LVBhc3M=", "Basic YWRtaW46 czNjcmV0LVBhc3M=",
+    };
+    for (unsigned i = 0; i < sizeof(bad_headers) / sizeof(bad_headers[0]); i++) {
+        http_set_password(&g_srv, USER, PASS);
+        calls = g_handler_calls;
+        r = get_with_header(bad_headers[i]);
+        if (r.status != 401) printf("  header \"%s\"\n", bad_headers[i]);
+        CHECK_EQ(r.status, 401);
+        CHECK_EQ(g_handler_calls, calls);
+    }
+    {   /* credentials far longer than any we would take */
+        static char longcred[700];
+        memset(longcred, 'a', sizeof(longcred) - 1);
+        memcpy(longcred, GOOD, strlen(GOOD));
+        http_set_password(&g_srv, USER, PASS);
+        r = get_as(longcred);
+        CHECK(r.status == 401 || r.status == 431);
+    }
+    /* two Authorization headers are malformed */
+    http_set_password(&g_srv, USER, PASS);
+    r = fetch("GET / HTTP/1.1\r\nAuthorization: Basic YWRtaW46czNjcmV0LVBhc3M=\r\nAuthorization: Basic eDp5\r\n\r\n");
+    CHECK_EQ(r.status, 400);
+
+    /* A password may contain a colon; a user name of nothing is possible */
+    http_set_password(&g_srv, "u", "p:w:d");
+    r = get_as("u:p:w:d");
+    CHECK_EQ(r.status, 200);
+    http_set_password(&g_srv, "", "only");
+    r = get_as(":only");
+    CHECK_EQ(r.status, 200);
+
+    /* The checks on where a request comes from are made first: the right
+     * password does not get a tricked browser in */
+    http_set_password(&g_srv, USER, PASS);
+    r = fetch("GET / HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Basic YWRtaW46czNjcmV0LVBhc3M=\r\n\r\n");
+    CHECK_EQ(r.status, 403);
+    r = fetch("POST /echo HTTP/1.1\r\nHost: 192.168.50.2\r\nOrigin: http://evil.example\r\n"
+              "Authorization: Basic YWRtaW46czNjcmV0LVBhc3M=\r\nContent-Length: 2\r\n\r\nhi");
+    CHECK_EQ(r.status, 403);
+    r = fetch("POST /echo HTTP/1.1\r\nHost: 192.168.50.2\r\nOrigin: http://192.168.50.2\r\n"
+              "Authorization: Basic YWRtaW46czNjcmV0LVBhc3M=\r\nContent-Length: 2\r\n\r\nhi");
+    CHECK_EQ(r.status, 200);
+    CHECK(body_is(&r, "hi"));
+
+    /* ---- Guessing is slowed down ---- */
+    http_set_password(&g_srv, USER, PASS);
+    calls = g_handler_calls;
+    r = get_as("admin:guess1");
+    CHECK_EQ(r.status, 401);
+    CHECK_EQ(g_srv.http.track[0].ip, IP_CLI);
+    /* now this address has to wait a second: nothing it sends is looked
+     * at, not even the right password */
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 429);
+    CHECK(body_is(&r, "429 Too Many Requests\n"));
+    r = get_as("admin:guess2");
+    CHECK_EQ(r.status, 429);
+    CHECK_EQ(g_handler_calls, calls);
+    CHECK_EQ(g_srv.http.track[0].fails, 1);         /* the unread guess did not count */
+    r = get_as(NULL);                               /* asking is still answered */
+    CHECK_EQ(r.status, 401);
+    run(1100);
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(g_srv.http.track[0].ip, IP4_ANY);      /* and all is forgiven */
+
+    /* each further wrong one doubles the wait: 1, 2, 4 ... seconds */
+    uint32_t waits[9];
+    for (int i = 0; i < 9; i++) {
+        r = get_as("admin:nope");
+        CHECK_EQ(r.status, 401);
+        waits[i] = g_srv.http.track[0].until_ms - g_now;
+        /* just before the wait is over: still held off; just after: looked at again */
+        run(waits[i] > 300 ? waits[i] - 300 : 0);
+        r = get_as(GOOD);
+        if (waits[i] > 600) CHECK_EQ(r.status, 429);
+        run(600);
+    }
+    CHECK(waits[0] > 900 && waits[0] <= 1000);
+    CHECK(waits[1] > 1900 && waits[1] <= 2000);
+    CHECK(waits[2] > 3900 && waits[2] <= 4000);
+    CHECK(waits[6] > 63000 && waits[6] <= 64000);
+    CHECK(waits[8] > 63000 && waits[8] <= 64000);   /* no longer than about a minute */
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 200);
+
+    /* An address that stops guessing is forgotten after a while */
+    r = get_as("admin:nope");
+    CHECK_EQ(g_srv.http.track[0].ip, IP_CLI);
+    run(1000 + 120000 + 200);
+    CHECK_EQ(g_srv.http.track[0].ip, IP4_ANY);
+
+    /* The wait is per address: another one is not held up */
+    http_set_password(&g_srv, USER, PASS);
+    r = get_as("admin:nope");
+    CHECK_EQ(r.status, 401);
+    client_address(IP4(192, 168, 50, 30));
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 200);
+    client_address(IP_CLI);
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 429);                        /* the first is still waiting */
+
+    /* Somebody guessing from more addresses than the table holds gains
+     * nothing by it: addresses not in the table then wait as well */
+    http_set_password(&g_srv, USER, PASS);
+    for (int i = 0; i < NET_HTTP_AUTH_TRACK; i++) {
+        client_address(IP4(192, 168, 50, (uint8_t)(100 + i)));
+        r = get_as("admin:nope");
+        CHECK_EQ(r.status, 401);
+    }
+    CHECK_EQ(g_srv.http.others_wait, 0);
+    client_address(IP4(192, 168, 50, 150));
+    r = get_as("admin:nope");                       /* one more: pushes one out */
+    CHECK_EQ(r.status, 401);
+    CHECK_EQ(g_srv.http.others_wait, 1);
+    client_address(IP4(192, 168, 50, 151));
+    calls = g_handler_calls;
+    r = get_as("admin:nope");                       /* a fresh address: not looked at */
+    CHECK_EQ(r.status, 429);
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 429);
+    CHECK_EQ(g_handler_calls, calls);
+    run(1100);
+    r = get_as(GOOD);                               /* after a second it is */
+    CHECK_EQ(r.status, 200);
+    client_address(IP_CLI);
+
+    /* Many random Authorization headers: none gets in, nothing breaks */
+    http_set_password(&g_srv, USER, PASS);
+    srand(4711);
+    int got_in = 0;
+    static char value[700];
+    for (int i = 0; i < 20000; i++) {
+        int len = rand() % 600;
+        int at = sprintf(value, rand() % 4 ? "Basic " : "");
+        for (int k = 0; k < len; k++) {
+            value[at + k] = rand() % 3 ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="[rand() % 65]
+                                       : (char)(33 + rand() % 94);
+        }
+        value[at + len] = 0;
+        g_srv.http.track[0].ip = g_srv.http.track[1].ip = IP4_ANY;     /* no waiting in this test */
+        r = get_with_header(value);
+        if (r.status == 200) got_in++;
+        if (r.status != 401 && r.status != 400 && r.status != 431) { CHECK_EQ(r.status, 401); break; }
+    }
+    CHECK_EQ(got_in, 0);
+
+    /* The password taken away again: open as before */
+    http_set_password(&g_srv, USER, NULL);
+    r = get_as(NULL);
+    CHECK_EQ(r.status, 200);
+    r = get_as("any:thing");                        /* and an unneeded one does no harm */
+    CHECK_EQ(r.status, 200);
+}
+
+static void test_local_only(void) {
+    printf("http: clients from outside the subnet\n");
+    struct response r;
+    int calls;
+
+    /* A client on another network, reaching the device through a router
+     * (here: each is the other's gateway on the same wire) */
+    fresh();
+    net_set_ip4(&g_srv, IP_SRV, IP_MASK, IP4(10, 1, 1, 1));
+    net_set_ip4(&g_cli, IP4(10, 1, 1, 1), IP4(255, 0, 0, 0), IP_SRV);
+    calls = g_handler_calls;
+    struct client *c = client_open(0, "GET / HTTP/1.1\r\n\r\n", 18);
+    for (int ms = 0; ms < 5000 && !c->closed; ms++) step(1);
+    CHECK(c->connected);                    /* TCP got through ... */
+    CHECK(c->closed);                       /* ... and the web server hung up at once */
+    CHECK_EQ(c->in_len, 0);
+    CHECK_EQ(g_handler_calls, calls);
+    CHECK_EQ(g_srv.http.not_local, 1);
+    CHECK_EQ(g_srv.http.requests, 0);
+    CHECK(server_idle());
+
+    /* just outside the subnet, and just inside */
+    net_set_ip4(&g_cli, IP4(192, 168, 51, 1), IP4(255, 255, 0, 0), IP4_ANY);
+    net_set_ip4(&g_srv, IP_SRV, IP_MASK, IP4(192, 168, 51, 1));
+    r = fetch("GET / HTTP/1.1\r\n\r\n");
+    CHECK_EQ(r.status, 0);
+    CHECK_EQ(g_srv.http.not_local, 2);
+    net_set_ip4(&g_cli, IP4(192, 168, 50, 254), IP_MASK, IP4_ANY);
+    r = fetch("GET / HTTP/1.1\r\n\r\n");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(g_srv.http.not_local, 2);
+
+    /* the right password makes no difference to where one is */
+    http_set_password(&g_srv, USER, PASS);
+    net_set_ip4(&g_cli, IP4(10, 1, 1, 1), IP4(255, 0, 0, 0), IP_SRV);
+    net_set_ip4(&g_srv, IP_SRV, IP_MASK, IP4(10, 1, 1, 1));
+    r = get_as(GOOD);
+    CHECK_EQ(r.status, 0);
+    CHECK_EQ(g_srv.http.not_local, 3);
+}
+
 static void test_timeouts(void) {
     printf("http: clients that stall\n");
     struct response r;
@@ -921,6 +1229,8 @@ int main(void) {
     test_requests();
     test_bad_requests();
     test_cross_site();
+    test_password();
+    test_local_only();
     test_timeouts();
     test_helpers();
     test_hostile();

@@ -79,6 +79,24 @@
 #define NET_HTTP_CHECK_ORIGIN       1
 #endif
 
+/* Serve only clients on the device's own subnet. A connection from any
+ * other address, which is what a request from the internet looks like when
+ * a router forwards a port to the device, is reset before a request is
+ * read. Set to 0 to serve routed networks too. */
+#ifndef NET_HTTP_LOCAL_ONLY
+#define NET_HTTP_LOCAL_ONLY         1
+#endif
+
+/* Password protection (http_set_password): the name shown in the browser's
+ * log-in box, and how many addresses that gave a wrong password are
+ * remembered in order to slow them down */
+#ifndef NET_HTTP_REALM
+#define NET_HTTP_REALM              "device"
+#endif
+#ifndef NET_HTTP_AUTH_TRACK
+#define NET_HTTP_AUTH_TRACK         4
+#endif
+
 /* A request has to be complete this long after the connection opened; the
  * client has to take some of the answer at least this often; and the whole
  * exchange may not take longer than the last */

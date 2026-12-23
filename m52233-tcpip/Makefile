@@ -37,6 +37,22 @@ FW_SRC = port/m52233/main.c port/m52233/board.c port/m52233/fec.c \
 FW_HDR = port/m52233/board.h port/m52233/fec.h $(STACK_HDR)
 GDBSERVER ?= m68k-gdbserver
 
+# The web server's password is given at build time and is not in the
+# sources:  make firmware WEB_PASSWORD=...  (letters, digits and - _ . only),
+# or put  WEB_PASSWORD = ...  in a file local.mk next to this Makefile, which
+# git ignores. Without one the web server has no password.
+-include local.mk
+WEB_USER ?= admin
+ifneq ($(strip $(WEB_PASSWORD)),)
+ifneq ($(shell printf '%s' '$(WEB_PASSWORD)' | tr -d 'A-Za-z0-9_.-'),)
+$(error WEB_PASSWORD may contain only letters, digits and - _ .)
+endif
+FW_CFLAGS += -DWEB_USER='"$(WEB_USER)"' -DWEB_PASSWORD='"$(WEB_PASSWORD)"' -DNET_HTTP_REALM='"M52233DEMO"'
+FW_PASSWORD_NOTE = web server: password protected (user $(WEB_USER))
+else
+FW_PASSWORD_NOTE = web server: NO PASSWORD (build with WEB_PASSWORD=... to set one)
+endif
+
 all: test
 
 test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp $(BUILD)/test_dns \
@@ -88,10 +104,11 @@ $(BUILD)/tap_stack: host/tap_main.c $(STACK_SRC) $(STACK_HDR)
 
 firmware: $(BUILD)/firmware.elf
 
-$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld
+$(BUILD)/firmware.elf: $(FW_SRC) $(FW_HDR) port/m52233/startup.S port/m52233/m52233.ld $(wildcard local.mk)
 	@mkdir -p $(BUILD)
-	$(FW_CC) $(FW_CFLAGS) -fno-builtin -fno-tree-loop-distribute-patterns \
+	@$(FW_CC) $(FW_CFLAGS) -fno-builtin -fno-tree-loop-distribute-patterns \
 		$(FW_LDFLAGS) -o $@ port/m52233/startup.S $(FW_SRC)
+	@echo "$(FW_PASSWORD_NOTE)"
 	$(CROSS)objcopy -O srec $@ $(BUILD)/firmware.s19
 	$(CROSS)size $@
 

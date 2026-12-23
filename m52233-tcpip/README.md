@@ -164,9 +164,20 @@ http_start(&net, 80, handler);
   without those headers, as curl and scripts make them, are not affected.
   Turn it off if the device is reached under other names, for example
   through a router's port forward.
+- **Password** (`http_set_password(&net, "user", "password")`): every
+  request then needs the user name and password (HTTP Basic authentication;
+  a browser shows its log-in box), and the handler sees only requests that
+  gave them. An address that gives a wrong password must wait before its
+  next attempt is even looked at: one second, doubling with each further
+  wrong one up to about a minute. Guessing from many addresses gains
+  nothing: once the table of waiting addresses is full, addresses not in it
+  wait as well. The password is not encrypted on the wire.
+- **Local clients only** (`NET_HTTP_LOCAL_ONLY`, on by default): a
+  connection from an address outside the device's own subnet is reset
+  before a request is read. That is what a request from the internet looks
+  like if a router forwards a port to the device.
 - **Not implemented:** keeping a connection for several requests, chunked
-  bodies, compression, ranges, conditional requests, and TLS. There is no
-  authentication.
+  bodies, compression, ranges, conditional requests, and TLS.
 
 Two changes in the TCP layer came with it, because an HTTP server is the
 side that closes first:
@@ -191,9 +202,11 @@ On the PC:
 | `make test`, idle timeout (`test_tcp_idle`) | 13 checks, 0 failures |
 | `make test`, DHCP against a simulated server (`test_dhcp`) | 254 checks, 0 failures; 300,000 damaged replies and 100,000 of pure noise with no fault |
 | `make test`, DNS against a simulated name server (`test_dns`) | 23,844 checks, 0 failures (most are per-iteration checks); 300,000 damaged answers and 100,000 datagrams of noise with no fault; 14 kinds of forged answer ignored |
-| `make test`, HTTP between two instances of the stack (`test_http`) | 483 checks, 0 failures; 39 kinds of bad request refused with the right status; 21 `Host` values and 15 `Host`/`Origin` pairs accepted or refused as they should be; stalled clients timed out; 60,000 damaged requests, every one answered with a well-formed response or dropped cleanly |
+| `make test`, HTTP between two instances of the stack (`test_http`) | 642 checks, 0 failures; password: 33 kinds of wrong or malformed credentials refused, guessing slowed down as designed, 20,000 random credentials never let in; a client outside the subnet reset; 39 kinds of bad request refused with the right status; 21 `Host` values and 15 `Host`/`Origin` pairs accepted or refused as they should be; stalled clients timed out; 60,000 damaged requests, every one answered with a well-formed response or dropped cleanly |
 | `make interop`, HTTP with curl | Pages, HEAD, a 100 kB download (checksum matches), a query, POST, and 404, 405 and 501 all as they should be; a foreign `Host` and a cross-site POST refused with 403 |
 | `make interop`, HTTP with Python clients | 300 requests in a row; 12 clients at once fetching 100 kB each, all intact; a request followed by a half-close answered; an unfinished request answered with 408 after 5.0 s; a TLS handshake on the port answered with an error |
+| `make interop`, HTTP with a password | curl: 401 without, 200 with, 401 for a wrong one, 429 for the right one straight after a wrong one and 200 a second later; a browser-style challenge and log-in works; of 20 wrong guesses in 0.01 s one was looked at |
+| `make interop`, a client on another network | Ping answered (so the route works); the web connection reset |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
 | `make interop-dhcp`, DHCP against dnsmasq 2.93 | Address, mask, router, name server and lease taken as given; fallback address in use before the server started and gone afterwards; ping, UDP and TCP on the leased address; lease renewed after 60 s; no refusals in the server's log |
 | TCP echo between two stacks over a line with up to 30% loss, duplicates and reordering | 50 kB intact in every one of 26 runs |
@@ -216,9 +229,12 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | Lease renewal on the board | Renewed 4 times in 260 s (every 55 to 60 s, as the server asked); address kept throughout |
 | Name look-up on the board (dnsmasq as DHCP and name server on the cable) | After its lease the board asked the name server DHCP had named for `coldfire-test.lan` and got 10.20.30.40 in 1 ms; one query sent, one answered; answer in the cache; board tests pass on the leased address |
 | Web server on the board (`board_test.py`) | Status page (984 bytes) and HEAD correct; JSON status parses; LED switched on and off by POST; 15 refusals as they should be, among them a foreign `Host` and a cross-site POST (which left the LED alone); 200 requests in a row in 0.4 s; 12 clients at once all served (3 sockets) in 2.5 s; unfinished request answered with 408 after 5.0 s; still serving afterwards |
+| Web password on the board (`board_test.py --password ...`) | 401 without it, also for a POST (LED untouched); 200 with it; 401 for a wrong one; 429 for the right one straight after; 200 a second later; all other web checks pass with it |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
-Not tested: on the board, a response longer than one segment (its largest
+Not tested: on the board, a client from another subnet (that rule is tested
+on the PC build; the board's only neighbour is on its subnet); on the
+board, a response longer than one segment (its largest
 page is 984 bytes; long responses are tested on the PC build), and the page
 in a real browser (it was fetched with Python only); on the board, a name
 that does not exist, an alias, or a name
@@ -246,6 +262,9 @@ is to remove the known ways in, and to test each defence.
 | Occupying all sockets by connecting and going silent | Idle timeout (60 s in the firmware) | Yes, also on the board |
 | Malformed, oversized or never-ending HTTP requests | Fixed buffers with every length checked; 400, 413, 431 or 408; time limits on the request, on the response and on the whole exchange | 60,000 damaged requests under sanitizers; time-outs also on the board |
 | A web page elsewhere using a visitor's browser against the device (DNS rebinding, cross-site POST, framing) | `Host` and `Origin` checked, framing forbidden | Yes, also on the board |
+| Other devices on the network using the web server | User name and password on every request | Yes, also on the board |
+| Guessing the password | Each wrong guess makes the address wait, doubling up to about a minute; many addresses gain nothing | Yes; the first step also on the board |
+| Reaching the web server from the internet through a forwarded port | Connections from outside the device's subnet are reset | PC build only |
 | Fragment, option and same-source-as-destination tricks | Fragments are dropped, options ignored, packets from our own or a broadcast address dropped | Yes |
 
 What it does not protect against:
@@ -262,15 +281,19 @@ What it does not protect against:
   The client only checks that a reply matches its own request (an
   unpredictable transaction number and its MAC address), which stops
   forgeries from outside the network segment, not from a machine on it.
-- **The web server is open to every device on the network.** It has no
-  password and no encryption: any program that can reach port 80 can read
-  the status and switch the LED, and anyone who can see the traffic can
-  read it. What it does refuse are requests a web browser was tricked into
-  making by a page from elsewhere (see "HTTP server"). TLS is not there, and
-  would be a tight fit in 32 kB of RAM; if the device is to be reached from
-  outside a trusted network, put it behind something that does the
-  encryption and the log-in. Do not put anything that matters behind it as
-  it is.
+- **Anyone who can see the web traffic.** Nothing is encrypted, so the
+  password and the pages can be read by a machine on the path, and on a
+  shared network a neighbour can put itself on the path (see the first
+  point). The password keeps out the other devices on the network; it does
+  not keep out an eavesdropper. TLS is not there, and would be a tight fit
+  in 32 kB of RAM; if the device is ever to be reached from outside a
+  trusted network, put it behind something that does the encryption.
+- **A web server built without a password** is open to every device on
+  its subnet.
+- **A neighbour faking its address.** "Local clients only" looks at the
+  address a connection comes from. That cannot be faked from the internet
+  (the answers would not come back), but it is no defence against a machine
+  on the local network.
 - **The web server can be kept busy.** A device on the network that opens
   connections and stalls can occupy all three sockets for up to five
   seconds at a time, again and again; the time limits bound that, they do
@@ -305,12 +328,17 @@ independent review.
 - **Services:** ping, UDP echo on port 7, TCP echo on port 7, and a web
   server on port 80: a status page at `/` that refreshes itself, the same
   figures as JSON at `/api/status`, and `POST /api/led` with `on=0` or
-  `on=1` to switch LED 3.
+  `on=1` to switch LED 3. It serves only clients on the board's subnet.
+- **Web password:** given when building, not in the sources:
+  `make firmware WEB_PASSWORD=...` (user name `admin` unless `WEB_USER=...`),
+  or a file `local.mk` with `WEB_PASSWORD = ...`, which git ignores. Without
+  one the build says so and the web server has no password. The password is
+  stored readable in the flash.
 - **LEDs:** 0 blinks while the main loop runs, 1 shows the link, 2 toggles
   on every frame received or sent, 3 is switched from the web page.
 - **Polled, no interrupts.** Time comes from PIT0 read as a free-running
   counter.
-- **Size:** 27.9 kB of flash, 23.7 kB of the 32 kB RAM (three TCP
+- **Size:** 29.2 kB of flash, 23.7 kB of the 32 kB RAM (three TCP
   connections, three HTTP requests at once), plus 2 kB reserved for the
   stack. The build writes each function's stack frame size to
   `build/*.su`; the deepest path, a web request answered from inside the
