@@ -211,10 +211,11 @@ http_start(&net, 80, handler);
 ## TLS
 
 > **Warning.** The TLS here, and all the cryptography under it, was written
-> by one author for this project and has been reviewed by nobody. It is
-> tested for correct results, not for resistance to attack. It keeps a
-> casual eavesdropper out. Do not rely on it against anyone who means it,
-> and do not reuse it elsewhere.
+> by one author for this project and has been reviewed by nobody. It has
+> been tested for correct results, against published attack vectors and by
+> fuzzing, but not for what it leaks through timing, and no test replaces a
+> review. It keeps a casual eavesdropper out. Do not rely on it against
+> anyone who means it, and do not reuse it elsewhere.
 
 ```c
 static struct tls_server tls;
