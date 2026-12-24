@@ -153,6 +153,16 @@ def main():
     except (OSError, ssl.SSLError) as e:
         refused = str(e)
     check("a TLS 1.2 client is refused", "PROTOCOL_VERSION" in refused.upper().replace(" ", "_"), refused[:70])
+    # that was a handshake that did not complete: this address now has to wait a second
+    time.sleep(0.2)
+    try:
+        c0, _ = connect()
+        c0.close()
+        turned = "served"
+    except (OSError, ssl.SSLError) as e:
+        turned = type(e).__name__
+    check("after an unfinished handshake the address is made to wait", turned != "served", turned)
+    time.sleep(1.2)
     unverified = ssl.create_default_context()
     try:
         s = unverified.wrap_socket(socket.create_connection((host, 443), timeout=40), server_hostname=host)
@@ -169,14 +179,18 @@ def main():
     check("there is no plain HTTP port", plain != "open", plain)
 
     # ---- a second connection: the key pair for it was made ahead of time
-    time.sleep(1.5)
+    # (two handshakes in a row did not complete: the wait is two seconds now)
+    time.sleep(2.5)
     c, took2 = connect()
     r, data = ask(c, "GET", "/api/status")
     st = json.loads(data) if r.status == 200 else {}
     check("a new connection after all that", r.status == 200, "%.1f s to set up" % took2)
-    print("board: %s handshakes, %s failed; last handshake %s ms on its own clock; stack used %s of %s bytes"
-          % (st.get("tls_handshakes"), st.get("tls_failed"), st.get("tls_last_handshake_ms"),
+    print("board: %s handshakes, %s failed, %s connections made to wait; last handshake %s ms on its own clock; "
+          "stack used %s of %s bytes"
+          % (st.get("tls_handshakes"), st.get("tls_failed"), st.get("tls_throttled"), st.get("tls_last_handshake_ms"),
              st.get("stack_used"), st.get("stack_room")))
+    check("the board counted the connection it made wait", isinstance(st.get("tls_throttled"), int) and st["tls_throttled"] >= 1,
+          str(st.get("tls_throttled")))
     check("the stack has room to spare", isinstance(st.get("stack_used"), int) and st["stack_used"] + 512 < st.get("stack_room", 0),
           "%s of %s bytes" % (st.get("stack_used"), st.get("stack_room")))
     c.close()

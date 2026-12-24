@@ -225,6 +225,125 @@ static void tls_put_record(struct net *n, struct tls_conn *t, uint8_t type, uint
     tls_flush(n, t);
 }
 
+/* ------------------------------------------------------------------ */
+/* Throttling                                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A handshake costs this server a third of a second of calculation and
+ * the client next to nothing, and only one connection is served at a
+ * time. So an address whose handshake did not complete, for whatever
+ * reason, is made to wait before its next connection is taken: a second,
+ * then two, four, and so on up to about a minute. A completed handshake
+ * clears its record, and so does two minutes of quiet.
+ *
+ * The same scheme as for wrong passwords in http.c, including what
+ * happens when the table of addresses is full: then somebody is using
+ * many addresses, and everybody not in the table waits a second as well.
+ *
+ * What it does not do: an address can be given a bad record by somebody
+ * else on the same network who uses that address; and a flood of
+ * connections that are not taken still has to be turned away one by one.
+ */
+#define SLOW_WAIT_MS    1000u   /* after the first unfinished handshake; doubles */
+#define SLOW_WAIT_MAX   6       /* ... up to 1000 << 6 = 64 s */
+#define SLOW_FORGET_MS  120000u
+
+#if NET_TLS_THROTTLE_TRACK > 0
+static struct tls_slow *slow_find(struct tls_server *s, ip4_t ip) {
+    for (int i = 0; i < NET_TLS_THROTTLE_TRACK; i++) {
+        if (s->slow[i].ip == ip && ip != IP4_ANY) {
+            return &s->slow[i];
+        }
+    }
+    return NULL;
+}
+
+/* A handshake from ip ended without completing */
+static void slow_failure(struct net *n, struct tls_server *s, ip4_t ip) {
+    struct tls_slow *t = slow_find(s, ip);
+
+    if (s->throttle_off || ip == IP4_ANY) {
+        return;
+    }
+    if (!t) {
+        /* a free place, else that of the address whose wait ends first */
+        t = &s->slow[0];
+        for (int i = 0; i < NET_TLS_THROTTLE_TRACK; i++) {
+            struct tls_slow *c = &s->slow[i];
+            if (c->ip == IP4_ANY) {
+                t = c;
+                break;
+            }
+            if ((int32_t)(c->until_ms - t->until_ms) < 0) {
+                t = c;
+            }
+        }
+        if (t->ip != IP4_ANY) {
+            s->others_until_ms = n->now_ms + SLOW_WAIT_MS;
+            s->others_wait = 1;
+        }
+        t->ip = ip;
+        t->fails = 0;
+    }
+    if (t->fails <= SLOW_WAIT_MAX) {
+        t->fails++;
+    }
+    t->until_ms = n->now_ms + (SLOW_WAIT_MS << (t->fails - 1));
+}
+
+/* A handshake from ip completed */
+static void slow_success(struct tls_server *s, ip4_t ip) {
+    struct tls_slow *t = slow_find(s, ip);
+
+    if (t) {
+        t->ip = IP4_ANY;
+        t->fails = 0;
+    }
+}
+
+/* 1 if a connection from ip is not to be taken yet */
+static int slow_blocked(struct net *n, struct tls_server *s, ip4_t ip) {
+    struct tls_slow *t = slow_find(s, ip);
+
+    if (s->throttle_off) {
+        return 0;
+    }
+    if (t) {
+        return (int32_t)(n->now_ms - t->until_ms) < 0;
+    }
+    if (s->others_wait) {
+        if ((int32_t)(n->now_ms - s->others_until_ms) < 0) {
+            return 1;
+        }
+        s->others_wait = 0;
+    }
+    return 0;
+}
+
+/* Addresses that have kept quiet long enough start afresh */
+static void slow_forget(struct net *n, struct tls_server *s) {
+    for (int i = 0; i < NET_TLS_THROTTLE_TRACK; i++) {
+        struct tls_slow *t = &s->slow[i];
+        if (t->ip != IP4_ANY && (int32_t)(n->now_ms - t->until_ms) >= (int32_t)SLOW_FORGET_MS) {
+            t->ip = IP4_ANY;
+            t->fails = 0;
+        }
+    }
+}
+#else
+static void slow_failure(struct net *n, struct tls_server *s, ip4_t ip) { (void)n; (void)s; (void)ip; }
+static void slow_success(struct tls_server *s, ip4_t ip) { (void)s; (void)ip; }
+static int slow_blocked(struct net *n, struct tls_server *s, ip4_t ip) { (void)n; (void)s; (void)ip; return 0; }
+static void slow_forget(struct net *n, struct tls_server *s) { (void)n; (void)s; }
+#endif
+
+void tls_set_throttle(struct tls_server *s, int on) {
+    if (s) {
+        s->throttle_off = !on;
+    }
+}
+
 static void tls_free(struct tls_conn *t) {
     crypto_wipe(t, sizeof(*t));         /* keys and all; state becomes TS_FREE */
 }
@@ -243,6 +362,9 @@ static void tls_drop(struct net *n, struct tls_conn *t, int abort_tcp) {
         } else {
             tcp_close(n, sock);
         }
+    }
+    if (!known) {
+        slow_failure(n, s, t->peer_ip);     /* a handshake that did not complete */
     }
     if (known && s->event) {
         /* the application gets a last look at its pointer before the slot is wiped */
@@ -929,6 +1051,7 @@ static void tls_input(struct net *n, struct tls_conn *t) {
             crypto_wipe(&t->job, sizeof(t->job));
             crypto_wipe(t->secret, sizeof(t->secret));
             t->state = TS_OPEN;
+            slow_success(s, t->peer_ip);
             s->handshakes++;
             s->handshake_ms = n->now_ms - t->started_ms;
             if (s->event) {
@@ -957,6 +1080,13 @@ static void tls_tcp_event(struct net *n, struct tcp_sock *sock, enum tcp_event e
     }
     if (ev == TCP_EV_CONNECTED) {
         t = NULL;
+        /* an address that left handshakes unfinished waits its turn */
+        if (slow_blocked(n, s, sock->rip)) {
+            s->throttled++;
+            sock->user = NULL;
+            tcp_abort(n, sock);
+            return;
+        }
         /* only clients on our own subnet, as for the web server */
         if (!NET_TLS_LOCAL_ONLY || ((sock->rip ^ n->ip) & n->netmask) == 0) {
             for (int i = 0; i < NET_TLS_CONNS; i++) {
@@ -975,6 +1105,7 @@ static void tls_tcp_event(struct net *n, struct tcp_sock *sock, enum tcp_event e
         memset(t, 0, sizeof(*t));
         t->state = TS_WAIT_CH;
         t->sock = sock;
+        t->peer_ip = sock->rip;
         t->started_ms = n->now_ms;
         sha256_init(&t->transcript);
         sock->user = t;
@@ -1021,6 +1152,7 @@ void tls_poll(struct net *n, struct tls_server *s) {
         return;
     }
     g_server = s;
+    slow_forget(n, s);
 
     for (int i = 0; i < NET_TLS_CONNS; i++) {
         struct tls_conn *t = &s->conn[i];

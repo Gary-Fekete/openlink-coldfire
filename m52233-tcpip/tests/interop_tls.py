@@ -172,7 +172,8 @@ def main():
     KEY = der[7:39].hex()
     big = bytes((i * 7 + i // 251) & 255 for i in range(100000))
 
-    stack = start_stack({}, "build/interop-tls-stack.log")
+    # (these tests make failing handshakes by the hundred: no throttling here; it has its own part below)
+    stack = start_stack({"TLS_THROTTLE": "0"}, "build/interop-tls-stack.log")
 
     print("--- TLS 1.3 handshake, checked by OpenSSL")
     t0 = time.time()
@@ -350,7 +351,8 @@ def main():
     check("no sanitizer report from the stack", "ERROR" not in log and "runtime error" not in log)
 
     print("--- HTTPS with the web password")
-    stack = start_stack({"HTTP_USER": "admin", "HTTP_PASSWORD": "pass-Word:123"}, "build/interop-tls-stack2.log")
+    stack = start_stack({"HTTP_USER": "admin", "HTTP_PASSWORD": "pass-Word:123", "TLS_THROTTLE": "0"},
+                        "build/interop-tls-stack2.log")
     ctx = context()
     r, _ = https_get("/", ctx)
     check("no password: 401, and the browser is asked", r.status == 401 and r.getheader("WWW-Authenticate", "").startswith("Basic"))
@@ -379,6 +381,71 @@ def main():
     c.close()
     stack.terminate()
     stack.wait()
+
+    print("--- clients that do not finish their handshakes are made to wait")
+    for last in range(21, 27):
+        sh("ip addr add 10.99.0.%d/24 dev tap0" % last)
+    stack = start_stack({}, "build/interop-tls-stack3.log")
+
+    def attempt(source=None):
+        """'served', or how the connection failed"""
+        try:
+            raw = socket.create_connection((STACK, 443), timeout=10, source_address=(source, 0) if source else None)
+            s = context().wrap_socket(raw, server_hostname=STACK)
+            s.sendall(b"GET / HTTP/1.1\r\nHost: 10.99.0.2\r\nConnection: close\r\n\r\n")
+            data = b""
+            while True:
+                part = s.recv(4096)
+                if not part:
+                    break
+                data += part
+            s.close()
+            return "served" if b"It works" in data else "no page"
+        except (OSError, ssl.SSLError) as e:
+            return type(e).__name__
+
+    def spoil(source=None):
+        """A handshake that fails: plain text where a ClientHello belongs"""
+        s = socket.create_connection((STACK, 443), timeout=5, source_address=(source, 0) if source else None)
+        try:
+            s.sendall(b"GET / HTTP/1.1\r\n\r\n")
+            s.recv(100)
+        except OSError:
+            pass
+        s.close()
+        time.sleep(0.15)
+
+    check("a client that has done nothing wrong is served", attempt() == "served")
+    spoil()
+    again = attempt()
+    check("after one unfinished handshake the same address is turned away at once", again != "served", again)
+    time.sleep(1.1)
+    check("... and served a second later", attempt() == "served")
+    spoil()
+    time.sleep(1.1)
+    spoil()
+    time.sleep(1.2)
+    early = attempt()
+    time.sleep(1.0)
+    late = attempt()
+    check("after two in a row the wait is two seconds", early != "served" and late == "served", "%s, then %s" % (early, late))
+    spoil()
+    time.sleep(1.1)
+    check("a completed handshake clears the record: one failure again costs one second",
+          attempt() == "served")
+    for last in range(21, 26):
+        spoil("10.99.0.%d" % last)
+    fresh = attempt("10.99.0.26")
+    time.sleep(1.2)
+    fresh_later = attempt("10.99.0.26")
+    check("failures from more addresses than are remembered: an address not seen before waits too",
+          fresh != "served" and fresh_later == "served", "%s, then %s" % (fresh, fresh_later))
+    stack.terminate()
+    stack.wait()
+    log = open("build/interop-tls-stack3.log").read()
+    waited = [int(x) for x in __import__("re").findall(r"(\d+) made to wait", log)]
+    check("the stack counted the three connections it made wait, and no sanitizer report",
+          waited == [3] and "ERROR" not in log and "runtime error" not in log, str(waited))
 
     for name in os.listdir(tmp):
         os.unlink(os.path.join(tmp, name))

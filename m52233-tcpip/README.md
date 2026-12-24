@@ -247,6 +247,19 @@ tls_poll(&net, &tls);                               /* in the main loop */
   with electrical noise from the chip's analogue-to-digital converter, and
   afterwards with more of it and with the timing of network events. See
   "Randomness" below. Someone who reads the flash gets the seed.
+- **Clients that do not finish their handshakes are made to wait.** A
+  handshake costs the board a third of a second of calculation and the
+  client next to nothing, and one connection is served at a time. An
+  address whose handshake did not complete, for whatever reason, is not
+  taken again for a second; after the next one in a row for two seconds,
+  then four, up to about a minute. A completed handshake clears the
+  record, and so does two minutes of quiet. Four addresses are remembered
+  (`NET_TLS_THROTTLE_TRACK`); when unfinished handshakes come from more
+  than that, addresses not seen before wait a second too, so that
+  changing address does not get round it. The same scheme as for wrong
+  passwords. A browser that shows its certificate warning has made one
+  unfinished handshake; by the time the warning has been read the second
+  is over.
 - **Not implemented:** HelloRetryRequest (a client must send an X25519 key
   share in its first message), session resumption, client certificates,
   TLS 1.2 and older, and TLS for the stack's own outgoing connections
@@ -503,6 +516,7 @@ On the PC:
 | `make interop-tls`: HTTPS against OpenSSL `s_client`, curl and Python `ssl` | Certificate verified by all three; pages, a 100 kB download, POST; 200 requests on one kept connection; the web password, asked and answered on one connection; a second client turned away while one is connected |
 | `make test-wycheproof`: the Project Wycheproof vectors (2026-12-24) | 1,350 checks, 0 failures. X25519: all 518 vectors (264 valid, 254 "acceptable", among them points of low order and on the twist; the 31 with an all-zero result are refused). ChaCha20-Poly1305: 256 valid vectors sealed and opened, 60 invalid ones refused (9 use a nonce length the functions cannot take). HMAC-SHA-256: 66 tags reproduced, 108 wrong ones differ. HKDF-SHA-256: 83 outputs reproduced. **One fault found and fixed:** HKDF gave output for lengths above 255 hashes, where it must refuse (nothing in the stack asks for more than 64 bytes). Wycheproof's ECDSA vectors are signatures to verify; the stack only signs, so they do not apply |
 | `make fuzz-tls`: coverage-guided fuzzing of the TLS server (2026-12-24, clang 23 libFuzzer with the address and undefined-behaviour sanitizers) | 1.92 million executions in 10 minutes on 20 processors: no failure. The inputs the fuzzer kept reach 91.5 % of the lines and 82 % of the branches of `tls.c`, and 70 % of the lines of `http.c` behind it. See "Fuzzing" in the TLS section for what the harness does and what it cannot show |
+| `make interop-tls`: unfinished handshakes are throttled (2026-12-24) | After one unfinished handshake the same address is turned away at once and served a second later; after two in a row the wait is two seconds; a completed handshake clears the record; with failures from five addresses (four are remembered) an address not seen before waits as well; the stack counted the three connections it made wait. The fuzzer ran another 555,000 executions over the changed code with no failure |
 | `make interop-tls`: what must be refused | TLS 1.2 client: "protocol version" alert; clients without ChaCha20-Poly1305, X25519 or ECDSA: "handshake failure"; plain HTTP or random bytes on the port: alert; 400 damaged ClientHellos: only alerts, silence or a normal answer; a changed byte in ciphertext or tag, and a replayed record: "bad record MAC"; an oversized record: "record overflow"; no sanitizer report throughout |
 | `make interop-mqtt`, against mosquitto 2.1.2 | Status messages arrive; the retained announcement is there; commands sent with QoS 0 and 1 are answered, also with QoS 1; mosquitto publishes the last will when the client dies |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
@@ -532,7 +546,7 @@ On the board, over a cable to a PC (100 Mbit/s full duplex):
 | MQTT on the board, against mosquitto 2.1.2 on the PC | Status through mosquitto; retained announcement `1`; LED switched four times with `mosquitto_pub`, status and web server agreeing; the whole of `board_test.py` passes while MQTT is connected; nothing objected to in mosquitto's log |
 | MQTT on the board with the PC's firewall closed | Four connection attempts in 40 s with no answer; the client kept retrying with growing pauses and the rest of the firmware ran normally |
 | Cryptography on the board (`make flash-bench`) | Every answer equal to the PC's (the chip is big-endian); timings in the "TLS" section; stack used from `main()`: X25519 1.1 kB, a signature 2.1 kB in one go (in the firmware both are done in small steps) |
-| HTTPS on the board (`make firmware TLS=1`, `board_tls_test.py`, 2026-12-23) | TLS 1.3 handshake with the certificate verified by Python and by curl: 3.3 s (3,244 ms on the board's clock) with the arithmetic in C, 0.6 s (569 ms) with the EMAC multiplication, 0.45 s (450 ms) with the additions and subtractions in assembly as well, 0.36 s (358 ms) with the squaring routine and the P-256 reduction, each passing the whole test; 100 pings during a handshake: none lost, average 4 ms, slowest 22 ms in C, average 1 ms, slowest 44 ms with the EMAC; 100 requests on one connection in 0.9 s; LED switched; cross-site POST and foreign `Host` refused; password over HTTPS (401, 401, 429, 200 on one connection); a second client turned away without disturbing the first; a TLS 1.2 client refused; a client without the certificate refuses the board; no plain HTTP port; a request with a browser's headers (734 bytes) answered; stack used 1,560 bytes of the 7,676 between the variables and the top of RAM |
+| HTTPS on the board (`make firmware TLS=1`, `board_tls_test.py`, 2026-12-23) | TLS 1.3 handshake with the certificate verified by Python and by curl: 3.3 s (3,244 ms on the board's clock) with the arithmetic in C, 0.6 s (569 ms) with the EMAC multiplication, 0.45 s (450 ms) with the additions and subtractions in assembly as well, 0.36 s (358 ms) with the squaring routine and the P-256 reduction, each passing the whole test; with the throttling added, the board turns its own tester away after the TLS 1.2 attempt and counts it; 100 pings during a handshake: none lost, average 4 ms, slowest 22 ms in C, average 1 ms, slowest 44 ms with the EMAC; 100 requests on one connection in 0.9 s; LED switched; cross-site POST and foreign `Host` refused; password over HTTPS (401, 401, 429, 200 on one connection); a second client turned away without disturbing the first; a TLS 1.2 client refused; a client without the certificate refuses the board; no plain HTTP port; a request with a browser's headers (734 bytes) answered; stack used 1,560 bytes of the 7,676 between the variables and the top of RAM |
 | Many clients in the same instant, on the board (2026-12-23) | Of 12 clients connecting at once, between 6 and 12 were served in nine runs; the others gave up after 5 s or were told 408. No wrong answer in any run, and the board served normally straight afterwards. Believed cause, reproduced on the PC build by dropping a quarter of the received frames but not confirmed on the board itself: the Ethernet driver has room for four received frames, a burst overflows it, and a Linux client whose request was lost repeats it only after 3 s. `board_test.py` now accepts 6 or more served and no wrong answers |
 | DHCP server stopped | Board kept the address until the lease ran out (18:35:23), then stopped answering on it; fixed address in use 10 s later; board tests pass on it |
 
@@ -607,9 +621,14 @@ What it does not protect against:
   is not what a bank would call encryption. If the device is ever to be
   reached from outside a trusted network, put it behind something that
   does TLS with established software.
-- **HTTPS is easy to keep busy.** Every connection attempt costs the board
-  seconds of calculating and there is one connection at a time, so a device
-  on the network that keeps connecting keeps everyone else out.
+- **HTTPS can still be kept busy, but not cheaply by one address.** There
+  is one connection at a time and a handshake costs the board a third of
+  a second. An address that leaves handshakes unfinished is made to wait,
+  longer each time (see the TLS section), so one device hammering the
+  port gets nowhere. What remains: a device that completes its handshakes
+  and holds the one connection; a device that can use many addresses on
+  the network slows everybody down to one attempt a second; and somebody
+  who can use another device's address can give that address a bad record.
 - **A web server built without a password** is open to every device on
   its subnet.
 - **MQTT is as trustworthy as the broker and the network.** Nothing is

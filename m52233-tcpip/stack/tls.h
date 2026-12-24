@@ -33,6 +33,11 @@
 #ifndef NET_TLS_TX_MAX
 #define NET_TLS_TX_MAX      768
 #endif
+/* Addresses whose unfinished handshakes are remembered, so that they can be
+ * made to wait before the next one (see "throttling" in tls.c); 0 = none */
+#ifndef NET_TLS_THROTTLE_TRACK
+#define NET_TLS_THROTTLE_TRACK  4
+#endif
 /* A handshake that is not finished after this long is given up */
 #ifndef NET_TLS_HANDSHAKE_TIMEOUT_MS
 #define NET_TLS_HANDSHAKE_TIMEOUT_MS    30000u
@@ -63,6 +68,8 @@ struct tls_conn {
     struct tcp_sock *sock;
     void *user;                 /* for the application */
     uint32_t started_ms;
+
+    ip4_t peer_ip;              /* who this is, for the throttling, after the socket has gone */
 
     struct sha256 transcript;
     uint8_t secret[32];         /* handshake secret, then master secret */
@@ -112,7 +119,19 @@ struct tls_server {
     uint8_t next_priv[32], next_pub[32];
     struct x25519_job next_job;
     struct tls_conn conn[NET_TLS_CONNS];
+#if NET_TLS_THROTTLE_TRACK > 0
+    /* addresses that began handshakes and did not finish them */
+    struct tls_slow {
+        ip4_t ip;               /* IP4_ANY = free */
+        uint8_t fails;          /* unfinished handshakes in a row */
+        uint32_t until_ms;      /* no connection from it is taken before this */
+    } slow[NET_TLS_THROTTLE_TRACK];
+    uint32_t others_until_ms;   /* when the table is full: a wait for everybody not in it */
+    uint8_t others_wait;
+#endif
+    uint8_t throttle_off;       /* tls_set_throttle(s, 0) */
     /* Counters */
+    uint32_t throttled;         /* connections not taken because the address had to wait */
     uint32_t handshakes, failed, timeouts, bad_records, refused, alerts_rx;
     uint32_t handshake_ms;      /* how long the last handshake took */
 };
@@ -139,6 +158,11 @@ void tls_poll(struct net *n, struct tls_server *s);
  * a noise source should give it some before the first connection and now
  * and then afterwards (the M52233 port uses its analogue converter). */
 void tls_add_entropy(struct tls_server *s, const uint8_t *data, size_t len);
+
+/* The throttling of clients that begin handshakes and do not finish them
+ * is on from the start; a test that makes hundreds of failing handshakes
+ * on purpose can turn it off. */
+void tls_set_throttle(struct tls_server *s, int on);
 
 /* Encrypt and send. Returns how many bytes were taken: 0 while the
  * previous record is still on its way out (TLS_EV_SENT tells when to try

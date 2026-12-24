@@ -26,6 +26,7 @@
 #define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,6 +203,15 @@ static struct tls_server g_tls;
 static struct tls_identity g_tls_id;
 static uint8_t g_tls_cert[2048], g_tls_key[32], g_tls_seed[32];
 
+/* A test that is done with us sends SIGTERM: leave the loop and print the
+ * statistics, as when the time is up */
+static volatile sig_atomic_t g_stop;
+
+static void on_term(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
 static void tls_setup(struct net *n) {
     FILE *f = fopen(getenv("TLS_CERT"), "rb");
     const char *key = getenv("TLS_KEY");
@@ -233,6 +243,9 @@ static void tls_setup(struct net *n) {
         exit(1);
     }
     tls_add_entropy(&g_tls, fresh, sizeof(fresh));     /* as a port with a noise source does */
+    if (getenv("TLS_THROTTLE") && atoi(getenv("TLS_THROTTLE")) == 0) {
+        tls_set_throttle(&g_tls, 0);    /* for tests that make failing handshakes by the hundred */
+    }
 }
 
 static ip4_t parse_ip(const char *text) {
@@ -325,6 +338,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     int seconds_arg = use_dhcp ? 3 : 4;
+    signal(SIGTERM, on_term);
     int seconds = argc > seconds_arg ? atoi(argv[seconds_arg]) : 0;
 
     g_fd = open("/dev/net/tun", O_RDWR);
@@ -409,7 +423,7 @@ int main(int argc, char **argv) {
         net_poll(&net, t);
         tls_poll(&net, &g_tls);
         mqtt_tick(&net, t);
-        if (seconds > 0 && t - start >= (uint32_t)seconds * 1000u) {
+        if (g_stop || (seconds > 0 && t - start >= (uint32_t)seconds * 1000u)) {
             break;
         }
     }
@@ -429,9 +443,11 @@ int main(int argc, char **argv) {
            (unsigned)net.http.unauthorized, (unsigned)net.http.wrong_password, (unsigned)net.http.held_off,
            (unsigned)net.http.kept);
     if (g_tls.port) {
-        printf("tls: %u handshakes, %u failed, %u timed out, %u bad records, %u refused, %u alerts received\n",
+        printf("tls: %u handshakes, %u failed, %u timed out, %u bad records, %u refused, %u alerts received, "
+               "%u made to wait\n",
                (unsigned)g_tls.handshakes, (unsigned)g_tls.failed, (unsigned)g_tls.timeouts,
-               (unsigned)g_tls.bad_records, (unsigned)g_tls.refused, (unsigned)g_tls.alerts_rx);
+               (unsigned)g_tls.bad_records, (unsigned)g_tls.refused, (unsigned)g_tls.alerts_rx,
+               (unsigned)g_tls.throttled);
     }
     if (net.mqtt.connects || net.mqtt.refused) {
         printf("mqtt: connected %u times, lost %u, refused %u, published %u, received %u, skipped %u, "

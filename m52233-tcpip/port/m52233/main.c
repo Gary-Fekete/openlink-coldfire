@@ -167,6 +167,7 @@ static struct http_text build_status(struct net *n, char *buf, uint16_t size) {
     http_put(&t, "TLS 1.3\",\n");
     put_field(&t, "tls_handshakes", g_tls.handshakes, 0);
     put_field(&t, "tls_failed", g_tls.failed, 0);
+    put_field(&t, "tls_throttled", g_tls.throttled, 0);
     put_field(&t, "tls_last_handshake_ms", g_tls.handshake_ms, 0);
 #else
     http_put(&t, "not built in\",\n");
