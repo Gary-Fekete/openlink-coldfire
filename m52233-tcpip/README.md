@@ -27,6 +27,12 @@ was written in assembly for the chip, its EMAC unit doing the multiplying),
 after which requests are served at about
 118 a second, and the board goes on answering ping while it calculates.
 
+**Building something with it?** [GUIDE.md](GUIDE.md) explains how to use
+the chip and this stack for measuring (data acquisition) and for switching
+things (a thermostat for a furnace or a water heater), with worked code,
+the memory and time budget, and what to settle about safety and security
+before anything is left running unattended.
+
 ## Layout
 
 | Path | Contents |
