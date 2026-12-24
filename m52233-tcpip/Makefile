@@ -121,7 +121,7 @@ tls-identity:
 all: test
 
 test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_dhcp $(BUILD)/test_dns \
-      $(BUILD)/test_http $(BUILD)/test_mqtt $(BUILD)/test_bignum
+      $(BUILD)/test_http $(BUILD)/test_mqtt $(BUILD)/test_bignum $(BUILD)/test_pid
 	./$(BUILD)/test_net
 	./$(BUILD)/test_tcp
 	./$(BUILD)/test_tcp_idle
@@ -130,6 +130,12 @@ test: $(BUILD)/test_net $(BUILD)/test_tcp $(BUILD)/test_tcp_idle $(BUILD)/test_d
 	./$(BUILD)/test_http
 	./$(BUILD)/test_mqtt
 	./$(BUILD)/test_bignum
+	./$(BUILD)/test_pid
+
+# The PID controller of the guide, against a simulated water tank
+$(BUILD)/test_pid: tests/test_pid.c port/m52233/pid.c port/m52233/pid.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -Iport/m52233 -o $@ tests/test_pid.c port/m52233/pid.c -lm
 
 $(BUILD)/test_bignum: tests/test_bignum.c port/m52233/asm_check.c port/m52233/asm_check.h stack/crypto.c stack/crypto.h
 	@mkdir -p $(BUILD)

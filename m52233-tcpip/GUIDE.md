@@ -394,6 +394,135 @@ not write to its flash. Either accept the built-in defaults after a
 power cut, or have the broker send the setpoint again when the board
 reconnects (publish it "retained" and the broker does that by itself).
 
+## Recipe 4: a PID loop
+
+Recipe 3 switches the heater fully on below the setpoint and fully off
+above it. A PID controller instead asks for a share of the power, more
+the further the temperature is below the setpoint, and trims that share
+until the temperature sits on the setpoint and stays there.
+
+### Whether you need one
+
+It depends on what switches the heater.
+
+- **A mechanical relay or a contactor** should switch a few times an
+  hour at most. Use recipe 3. A storage tank is slow and forgiving, and
+  on/off control with half a degree either side is what its own
+  thermostat does.
+- **A solid-state relay** can switch every few seconds without wearing,
+  so the element can be given 40 % power by being on for 8 seconds in
+  every 20. That is what a PID loop needs, and with it the temperature
+  can be held much more closely.
+
+The difference, on a simulated 150 litre tank with a 3 kW element
+(`tests/test_pid.c`):
+
+| | Plain on/off (recipe 3) | PID with a solid-state relay |
+|---|---|---|
+| Water temperature once settled, setpoint 55 | 54.5 to 55.9 | 55.0 to 55.1 |
+| Highest temperature, heating up from 15 degrees | 55.9 | 55.5 |
+| Relay operations in ten hours | 6 | about 1,300 |
+
+So PID buys a steadier temperature at the price of a relay that must be
+solid-state. Where it really earns its place is where the water is
+flowing or the mass is small: an instantaneous heater, a mixing loop, a
+brewing kettle. For a large tank that only has to be "hot enough", the
+simple loop is the sound choice.
+
+### The code
+
+`port/m52233/pid.c` is a PID controller in whole numbers (the chip has
+no floating-point unit): temperatures in tenths of a degree, power in
+thousandths. Add it to `FW_SRC` in the Makefile. It is 328 bytes of
+code and 20 bytes of RAM.
+
+```c
+#include "pid.h"
+
+static struct pid g_pid = {.kp = 30, .ki = 8, .kd = 60};   /* see "Tuning" */
+static uint32_t g_pid_ms, g_window_ms;
+static int g_power;                         /* 0 to 1000 */
+static uint8_t g_pid_was_off = 1;
+
+#define PID_STEP_MS     10000u              /* a tank changes slowly: every 10 s is plenty */
+#define PID_WINDOW_MS   20000u              /* the relay's on/off window */
+#define HARD_LIMIT      650                 /* 65.0 degrees: off above this, whatever the loop says */
+
+/* in the main loop */
+if (!g_enabled || !g_sensor_ok || g_temperature >= HARD_LIMIT) {
+    g_power = 0;
+    g_pid_was_off = 1;                      /* start afresh when it may run again */
+} else if (g_pid_was_off || now - g_pid_ms >= PID_STEP_MS) {
+    if (g_pid_was_off) {
+        pid_reset(&g_pid);
+        g_window_ms = now;
+        g_pid_was_off = 0;
+    }
+    g_pid_ms = now;
+    g_power = pid_step(&g_pid, g_setpoint, g_temperature);
+}
+heat_output(pid_time_proportion(now, &g_window_ms, PID_WINDOW_MS, g_power));
+```
+
+`g_enabled`, `g_sensor_ok`, `g_setpoint`, `g_temperature` and
+`heat_output()` are those of recipe 3, and everything said there still
+holds: no believable reading means no heat, and the setpoint is clamped
+where it comes in from the network. Two things are different:
+
+- **There is a hard limit in the code**, separate from the loop. A PID
+  loop with bad settings can overshoot or oscillate; the limit switches
+  the heater off regardless. It is in addition to the appliance's own
+  over-temperature cut-out, not a replacement for it.
+- **The loop is started afresh** whenever the heater has been held off
+  for another reason, so that nothing it had saved up is applied when it
+  resumes.
+
+### What the three parts do, and what is special about a heater
+
+- **Proportional** (`kp`): power in proportion to how far the
+  temperature is below the setpoint. With `kp = 30`, full power until
+  3.3 degrees below, tapering to nothing at the setpoint. By itself it
+  settles a little below the setpoint, at the point where the power just
+  balances the heat lost.
+- **Integral** (`ki`): closes that gap, by slowly adding power for as
+  long as the temperature stays below.
+- **Derivative** (`kd`): eases off while the temperature is rising fast,
+  which matters when the sensor answers late.
+
+A heater can add heat and cannot take it away. An overshoot cannot be
+corrected, only waited out. That makes the integral part the dangerous
+one: during the long climb from cold the heater is flat out for hours,
+and an integral that kept growing all that time would hold the heater
+on far past the setpoint. The code prevents that (the integral only
+grows while the output is not already at its limit, and is never
+negative), and it takes the derivative from the measured temperature so
+that changing the setpoint does not jolt the output.
+
+### Tuning
+
+The numbers above were chosen for the simulated tank. Yours will be
+different: they depend on the element's power, the amount of water and
+above all on where the sensor is and how late it answers.
+
+1. Start with `ki = 0` and `kd = 0` and a cautious `kp` (say 20: full
+   power until five degrees below).
+2. Heat up from cold and watch. If the temperature goes past the
+   setpoint, lower `kp`. If it creeps up very slowly at the end, raise
+   it.
+3. It will settle a little below the setpoint. Add `ki` in small steps
+   (2, 4, 8) until the gap closes within some tens of minutes. If the
+   temperature starts to swing slowly above and below, halve it.
+4. Add `kd` only if step 2 overshoots because the sensor is slow. Too
+   much makes the output twitch with every flicker of the reading:
+   feed the loop an averaged temperature (recipe 1).
+5. Then test the disturbances: draw off hot water, change the setpoint
+   up and down, and check that the hard limit works by setting it just
+   above the present temperature.
+
+Publish `g_power` and the temperature over MQTT while you tune, and
+plot them on the PC: tuning by looking at a graph takes an afternoon;
+tuning by guessing takes a week.
+
 ## Before it switches a heater
 
 A furnace or a water heater can burn a house down, scald somebody or
@@ -415,6 +544,12 @@ prevents that.
   switches several kilowatts. That needs a contactor rated for the load,
   proper enclosures and fusing, and in most places a licensed person and
   an inspection. A relay module from a hobby shop is not it.
+- **A solid-state relay fails "on".** When one breaks it usually
+  conducts for good, and it leaks a little current even when off. If
+  you use one for the PID loop, put a contactor in series with it that
+  your controller can open (and that opens by itself without power),
+  give the relay the heat sink its maker specifies, and never work on
+  the element with only the solid-state relay "off".
 - **Keep the low-voltage side and the mains side apart**: isolation
   rated for the voltage, separate wiring, the board in its own
   enclosure.
