@@ -20,7 +20,7 @@ STACK_HDR = stack/net.h stack/net_config.h stack/tls.h stack/crypto.h
 
 BUILD = build
 
-.PHONY: all test test-crypto test-wycheproof interop interop-dhcp interop-mqtt interop-tls firmware flash bench flash-bench tls-identity clean
+.PHONY: all test test-crypto test-wycheproof fuzz-tls interop interop-dhcp interop-mqtt interop-tls firmware flash bench flash-bench tls-identity clean
 
 # ---- Firmware for the M52233DEMO ----
 CROSS = m68k-elf-
@@ -173,6 +173,32 @@ interop: $(BUILD)/tap_stack
 CRYPTO_SRC = stack/crypto.c
 test-crypto: $(BUILD)/crypto_tool
 	python3 -I -B tests/test_crypto.py $(BUILD)/crypto_tool
+
+# Coverage-guided fuzzing of the TLS server (tests/fuzz_tls.c) with clang's
+# libFuzzer and the sanitizers. Inputs that make it fail are kept in
+# build/fuzz/crashes; what the fuzzer has learnt is kept in build/fuzz/corpus
+# and reused by the next run. Each process writes a log, build/fuzz/fuzz-N.log.
+# (libFuzzer's -fork mode is not used: with clang 23.1 it crashes in the
+# fuzzer's own code after a few seconds.)
+#   make fuzz-tls                     five minutes on every processor
+#   make fuzz-tls FUZZ_SECONDS=3600 FUZZ_JOBS=8
+FUZZ_CC ?= clang
+FUZZ_SECONDS ?= 300
+FUZZ_JOBS ?= $(shell nproc)
+
+$(BUILD)/fuzz_tls: tests/fuzz_tls.c tests/fuzz_tls_hello.h tests/test_util.h $(STACK_SRC) $(STACK_HDR)
+	@mkdir -p $(BUILD)
+	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+		-Istack -Itests -Wall -Wextra -Wno-unused-function -Wno-unused-variable \
+		-o $@ tests/fuzz_tls.c $(filter-out stack/tls.c,$(STACK_SRC))
+
+fuzz-tls: $(BUILD)/fuzz_tls
+	@mkdir -p $(BUILD)/fuzz/corpus $(BUILD)/fuzz/seeds $(BUILD)/fuzz/crashes
+	python3 -I -B tests/fuzz_tls_seeds.py $(BUILD)/fuzz/seeds
+	cd $(BUILD)/fuzz && ../fuzz_tls -jobs=$(FUZZ_JOBS) -workers=$(FUZZ_JOBS) -max_total_time=$(FUZZ_SECONDS) \
+		-max_len=3000 -artifact_prefix=crashes/ corpus seeds > /dev/null 2>&1; \
+		for f in fuzz-*.log; do tail -n 2 $$f | head -n 1; done | sort | tail -n 3
+	@echo "failing inputs kept in $(BUILD)/fuzz/crashes: $$(ls $(BUILD)/fuzz/crashes | wc -l)"
 
 # The Project Wycheproof test vectors for the algorithms the stack has
 # (X25519, ChaCha20-Poly1305, HMAC-SHA-256, HKDF-SHA-256). The files are

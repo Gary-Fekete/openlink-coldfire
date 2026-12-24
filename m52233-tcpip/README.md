@@ -34,7 +34,7 @@ after which requests are served at about
 | `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`, `mqtt.c`, `tls.c` (TLS 1.3 server), `crypto.c` (its cryptography). Interface in `net.h`, sizes in `net_config.h` |
 | `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `adc_noise.c` (randomness from the analogue converter), `libc_min.c`, `main.c` (demo); `emac_mul.S` (big-number multiplication with the EMAC unit), `bn_addsub.S` (addition and subtraction with the carry flag), `asm_check.c` (compares both with the C versions), `bench_crypto.c` (benchmark firmware) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
-| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`, `test_bignum.c`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `crypto_tool.c` and `test_crypto.py` (the cryptography against OpenSSL), `interop_tls.py` (HTTPS against real clients); `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
+| `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`, `test_bignum.c`; `fuzz_tls.c` (fuzz harness for the TLS server) with `fuzz_tls_seeds.py`; `test_wycheproof.py`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `crypto_tool.c` and `test_crypto.py` (the cryptography against OpenSSL), `interop_tls.py` (HTTPS against real clients); `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
 ## Building and testing
 
@@ -331,6 +331,43 @@ compute exactly the same.
   the base point for the signature, or a faster inversion. Neither has
   been tried.
 
+### Fuzzing
+
+`make fuzz-tls` runs clang's libFuzzer on the TLS server for five minutes
+on every processor (`FUZZ_SECONDS`, `FUZZ_JOBS` to change that). The fuzzer
+watches which code each input reaches and keeps and varies the inputs that
+reach something new, so it works its way into code that random bytes never
+get to.
+
+- **The harness** (`tests/fuzz_tls.c`) is a small TCP client that knows
+  the server's secrets: it includes `tls.c` and reads the connection's
+  keys. So the fuzzer's bytes are not only thrown at the port; they are
+  also put inside correctly encrypted records, of any content type, and
+  reach the code behind the encryption (the Finished check, key updates,
+  alerts, and the web server's request parser), where a stranger's bytes
+  never arrive. An input is a script: start at a new connection, at the
+  point where the client's Finished is awaited, or with the connection
+  open; then send bytes as they are, or inside a record, or the right
+  ClientHello or Finished; let time pass; close.
+- **What stops a run**, besides the sanitizers: the connection becoming
+  open without the right Finished having been sent, or the web handler
+  being called on a connection that is not open (either would be a way
+  past the handshake); and any of the lengths and positions the code keeps
+  about its buffers leaving its buffer (the sanitizers do not see one
+  field of a structure overflowing into the next).
+- **Result (2026-12-24):** 1.92 million executions, no failure. Measured
+  afterwards with a coverage build: the kept inputs execute 91.5 % of the
+  lines of `tls.c` (82 % of its branches), 93 % of `crypto.c`, 70 % of
+  `http.c`.
+- **What that does not show.** Ten minutes is short; fuzzing campaigns
+  run for days. The harness has one connection per input, so nothing that
+  needs two clients is reached. It finds crashes, overruns and the two
+  logic faults it checks for; it cannot find a weakness in the
+  cryptography or a wrong answer that breaks no rule it knows.
+- **A fault in the tool, not the stack:** libFuzzer's `-fork` mode crashes
+  in its own code after a few seconds with clang 23.1, so the target uses
+  `-jobs`/`-workers` instead.
+
 ### Randomness
 
 TLS needs numbers nobody can predict, new ones at every start. The stored
@@ -465,6 +502,7 @@ On the PC:
 | `make test-crypto`: the cryptography against OpenSSL 4.1.1 and Python | 1,218 checks, 0 failures: SHA-256, HMAC and HKDF against Python; ChaCha20, Poly1305 and X25519 against OpenSSL; P-256 public keys against OpenSSL and, for values near the ends of the range, Python integers; every ECDSA signature accepted by OpenSSL, rejected with one bit changed, and equal to RFC 6979 done in Python; four test vectors from the RFCs |
 | `make interop-tls`: HTTPS against OpenSSL `s_client`, curl and Python `ssl` | Certificate verified by all three; pages, a 100 kB download, POST; 200 requests on one kept connection; the web password, asked and answered on one connection; a second client turned away while one is connected |
 | `make test-wycheproof`: the Project Wycheproof vectors (2026-12-24) | 1,350 checks, 0 failures. X25519: all 518 vectors (264 valid, 254 "acceptable", among them points of low order and on the twist; the 31 with an all-zero result are refused). ChaCha20-Poly1305: 256 valid vectors sealed and opened, 60 invalid ones refused (9 use a nonce length the functions cannot take). HMAC-SHA-256: 66 tags reproduced, 108 wrong ones differ. HKDF-SHA-256: 83 outputs reproduced. **One fault found and fixed:** HKDF gave output for lengths above 255 hashes, where it must refuse (nothing in the stack asks for more than 64 bytes). Wycheproof's ECDSA vectors are signatures to verify; the stack only signs, so they do not apply |
+| `make fuzz-tls`: coverage-guided fuzzing of the TLS server (2026-12-24, clang 23 libFuzzer with the address and undefined-behaviour sanitizers) | 1.92 million executions in 10 minutes on 20 processors: no failure. The inputs the fuzzer kept reach 91.5 % of the lines and 82 % of the branches of `tls.c`, and 70 % of the lines of `http.c` behind it. See "Fuzzing" in the TLS section for what the harness does and what it cannot show |
 | `make interop-tls`: what must be refused | TLS 1.2 client: "protocol version" alert; clients without ChaCha20-Poly1305, X25519 or ECDSA: "handshake failure"; plain HTTP or random bytes on the port: alert; 400 damaged ClientHellos: only alerts, silence or a normal answer; a changed byte in ciphertext or tag, and a replayed record: "bad record MAC"; an oversized record: "record overflow"; no sanitizer report throughout |
 | `make interop-mqtt`, against mosquitto 2.1.2 | Status messages arrive; the retained announcement is there; commands sent with QoS 0 and 1 are answered, also with QoS 1; mosquitto publishes the last will when the client dies |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
