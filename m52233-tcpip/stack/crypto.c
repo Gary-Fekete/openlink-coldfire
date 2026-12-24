@@ -204,12 +204,18 @@ void hkdf_extract(const uint8_t *salt, size_t saltlen, const uint8_t *ikm, size_
     hmac_sha256(salt, saltlen, ikm, ikmlen, prk);
 }
 
-void hkdf_expand(const uint8_t prk[32], const uint8_t *info, size_t infolen, uint8_t *out,
-                 size_t outlen) {
+int hkdf_expand(const uint8_t prk[32], const uint8_t *info, size_t infolen, uint8_t *out,
+                size_t outlen) {
     uint8_t t[32];
     uint8_t counter = 1;
     size_t have = 0;
 
+    /* HKDF gives at most 255 hashes' worth: beyond that the one-byte block
+     * counter would start again and the output repeat. Nothing here asks
+     * for more than 64 bytes; found missing by the Wycheproof vectors. */
+    if (outlen > 255u * 32u) {
+        return -1;
+    }
     while (outlen) {
         struct hmac_sha256 h;
         hmac_init(&h, prk, 32);
@@ -225,6 +231,7 @@ void hkdf_expand(const uint8_t prk[32], const uint8_t *info, size_t infolen, uin
         counter++;
     }
     crypto_wipe(t, sizeof(t));
+    return 0;
 }
 
 void hkdf_expand_label(const uint8_t secret[32], const char *label, const uint8_t *context,
@@ -252,7 +259,9 @@ void hkdf_expand_label(const uint8_t secret[32], const char *label, const uint8_
         memcpy(info + at, context, contextlen);
         at += contextlen;
     }
-    hkdf_expand(secret, info, at, out, outlen);
+    if (hkdf_expand(secret, info, at, out, outlen) != 0) {
+        memset(out, 0, outlen);         /* cannot happen for the lengths TLS asks for */
+    }
 }
 
 /* ------------------------------------------------------------------ */

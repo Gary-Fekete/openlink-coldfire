@@ -211,6 +211,10 @@ static void tls_setup(struct net *n) {
         fprintf(stderr, "tls: need TLS_CERT (a DER file) and TLS_KEY (64 hex digits)\n");
         exit(1);
     }
+    uint8_t fresh[32];
+    if (fread(fresh, 1, sizeof(fresh), r) != sizeof(fresh)) {
+        exit(1);
+    }
     g_tls_id.cert_len = (uint16_t)fread(g_tls_cert, 1, sizeof(g_tls_cert), f);
     fclose(f);
     fclose(r);
@@ -228,6 +232,7 @@ static void tls_setup(struct net *n) {
                 (unsigned)g_tls_id.cert_len, (unsigned)NET_TLS_TX_MAX - 16);
         exit(1);
     }
+    tls_add_entropy(&g_tls, fresh, sizeof(fresh));     /* as a port with a noise source does */
 }
 
 static ip4_t parse_ip(const char *text) {

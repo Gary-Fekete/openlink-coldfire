@@ -20,7 +20,7 @@ STACK_HDR = stack/net.h stack/net_config.h stack/tls.h stack/crypto.h
 
 BUILD = build
 
-.PHONY: all test test-crypto interop interop-dhcp interop-mqtt interop-tls firmware flash bench flash-bench tls-identity clean
+.PHONY: all test test-crypto test-wycheproof interop interop-dhcp interop-mqtt interop-tls firmware flash bench flash-bench tls-identity clean
 
 # ---- Firmware for the M52233DEMO ----
 CROSS = m68k-elf-
@@ -39,8 +39,8 @@ FW_CFLAGS = $(FW_CPU) -std=gnu11 -Os -g -Wall -Wextra -Wshadow \
 FW_LDFLAGS = $(FW_CPU) -nostdlib -nostartfiles -T port/m52233/m52233.ld \
              -Wl,--gc-sections -Wl,-Map=$(BUILD)/firmware.map
 FW_SRC = port/m52233/main.c port/m52233/board.c port/m52233/fec.c \
-         port/m52233/libc_min.c $(STACK_SRC)
-FW_HDR = port/m52233/board.h port/m52233/fec.h $(STACK_HDR)
+         port/m52233/adc_noise.c port/m52233/libc_min.c $(STACK_SRC)
+FW_HDR = port/m52233/board.h port/m52233/fec.h port/m52233/adc_noise.h $(STACK_HDR)
 GDBSERVER ?= m68k-gdbserver
 
 # The public-key cryptography's inner routines are in assembly for this
@@ -174,6 +174,21 @@ CRYPTO_SRC = stack/crypto.c
 test-crypto: $(BUILD)/crypto_tool
 	python3 -I -B tests/test_crypto.py $(BUILD)/crypto_tool
 
+# The Project Wycheproof test vectors for the algorithms the stack has
+# (X25519, ChaCha20-Poly1305, HMAC-SHA-256, HKDF-SHA-256). The files are
+# not part of this repository: they are fetched from the project's own
+# when they are not in build/wycheproof yet.
+WYCHEPROOF_URL = https://raw.githubusercontent.com/C2SP/wycheproof/main/testvectors_v1
+WYCHEPROOF_FILES = x25519_test.json chacha20_poly1305_test.json hmac_sha256_test.json hkdf_sha256_test.json
+
+test-wycheproof: $(BUILD)/crypto_tool
+	@mkdir -p $(BUILD)/wycheproof
+	@for f in $(WYCHEPROOF_FILES); do \
+		[ -s $(BUILD)/wycheproof/$$f ] || { echo "fetching $$f"; \
+		curl -sfL -m 120 -o $(BUILD)/wycheproof/$$f $(WYCHEPROOF_URL)/$$f || exit 1; }; \
+	done
+	python3 -I -B tests/test_wycheproof.py $(BUILD)/crypto_tool $(BUILD)/wycheproof
+
 $(BUILD)/crypto_tool: tests/crypto_tool.c $(CRYPTO_SRC) stack/crypto.h
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) $(SANITIZE) -o $@ tests/crypto_tool.c $(CRYPTO_SRC)
@@ -217,13 +232,14 @@ bench: $(BUILD)/bench.elf
 
 $(BUILD)/bench.elf: port/m52233/bench_crypto.c port/m52233/bench_expect.h port/m52233/board.c port/m52233/board.h \
 		port/m52233/libc_min.c port/m52233/startup.S port/m52233/m52233.ld stack/crypto.c stack/crypto.h \
-		port/m52233/emac_mul.S port/m52233/bn_addsub.S port/m52233/asm_check.c port/m52233/asm_check.h FORCE
+		port/m52233/emac_mul.S port/m52233/bn_addsub.S port/m52233/asm_check.c port/m52233/asm_check.h \
+		port/m52233/adc_noise.c port/m52233/adc_noise.h FORCE
 	@mkdir -p $(BUILD)
 	$(FW_CC) $(FW_CPU) -std=gnu11 -Os -g -Wall -Wextra -Wshadow -ffunction-sections -fdata-sections \
 		-ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -Istack -Iport/m52233 $(FW_ASM_FLAGS) \
 		$(FW_CPU) -nostdlib -nostartfiles -T port/m52233/m52233.ld -Wl,--gc-sections \
 		-o $@ port/m52233/startup.S port/m52233/bench_crypto.c port/m52233/board.c port/m52233/libc_min.c stack/crypto.c \
-		port/m52233/asm_check.c $(FW_ASM_SRC)
+		port/m52233/asm_check.c port/m52233/adc_noise.c $(FW_ASM_SRC)
 	$(CROSS)size $@
 
 flash-bench: $(BUILD)/bench.elf

@@ -32,7 +32,7 @@ after which requests are served at about
 | Path | Contents |
 |---|---|
 | `stack/` | The stack, portable C11: `net_core.c` (Ethernet, checksum), `arp.c`, `ipv4.c` (IPv4 and ICMP), `udp.c`, `tcp.c`, `dhcp.c`, `dns.c`, `http.c`, `mqtt.c`, `tls.c` (TLS 1.3 server), `crypto.c` (its cryptography). Interface in `net.h`, sizes in `net_config.h` |
-| `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `libc_min.c`, `main.c` (demo); `emac_mul.S` (big-number multiplication with the EMAC unit), `bn_addsub.S` (addition and subtraction with the carry flag), `asm_check.c` (compares both with the C versions), `bench_crypto.c` (benchmark firmware) |
+| `port/m52233/` | The board: `startup.S`, `m52233.ld`, `board.c` (clock, timer, LEDs), `fec.c` (Ethernet driver), `adc_noise.c` (randomness from the analogue converter), `libc_min.c`, `main.c` (demo); `emac_mul.S` (big-number multiplication with the EMAC unit), `bn_addsub.S` (addition and subtraction with the carry flag), `asm_check.c` (compares both with the C versions), `bench_crypto.c` (benchmark firmware) |
 | `host/tap_main.c` | Runs the stack on a Linux TAP device |
 | `tests/` | Unit tests `test_net.c`, `test_tcp.c`, `test_dhcp.c`, `test_dns.c`, `test_http.c`, `test_mqtt.c`, `test_bignum.c`; `mqtt_broker.py` (a test broker), `interop_mqtt.py`, `board_mqtt_test.py`; `crypto_tool.c` and `test_crypto.py` (the cryptography against OpenSSL), `interop_tls.py` (HTTPS against real clients); `interop.sh` (against Linux), `interop_dhcp.sh` (DHCP and DNS against dnsmasq); `board_test.py` (against a real board) |
 
@@ -243,8 +243,10 @@ tls_poll(&net, &tls);                               /* in the main loop */
   (1280) bytes; longer ones are refused with an alert.
 - **Random numbers:** the chip has no hardware random number generator
   (only the MCF52235 has one). The generator is seeded with 32 random bytes
-  made on the PC and stored in the firmware, stirred with the timing of
-  network events. Someone who reads the flash gets the seed.
+  made on the PC and stored in the firmware, then stirred at every start
+  with electrical noise from the chip's analogue-to-digital converter, and
+  afterwards with more of it and with the timing of network events. See
+  "Randomness" below. Someone who reads the flash gets the seed.
 - **Not implemented:** HelloRetryRequest (a client must send an X25519 key
   share in its first message), session resumption, client certificates,
   TLS 1.2 and older, and TLS for the stack's own outgoing connections
@@ -329,6 +331,65 @@ compute exactly the same.
   the base point for the signature, or a faster inversion. Neither has
   been tried.
 
+### Randomness
+
+TLS needs numbers nobody can predict, new ones at every start. The stored
+seed alone cannot give that: it is the same at every start, and until
+network traffic had arrived there was nothing to tell one start from the
+next. Since 2026-12-24 the firmware gathers electrical noise before it
+starts the network.
+
+- **The source** (`port/m52233/adc_noise.c`): the 12-bit analogue-to-digital
+  converter, scanning its eight inputs AN0 to AN7 as they are. No
+  converter gives the same number twice for the same voltage; the lowest
+  bits flicker. Every reading is hashed (SHA-256), so it does not matter
+  which bits of which input carry the noise.
+- **How much:** 512 scans at start (about 50 ms) for the TLS generator, 64
+  more for the stack's own secrets (TCP sequence numbers, SYN cookies,
+  ports), and 8 scans every second after that.
+- **Measured on the M52233DEMO** (two runs of 600 scans, the first 100
+  left out because the inputs were still settling):
+
+  | Inputs | Step from one reading to the next | Most common step |
+  |---|---|---|
+  | AN1, AN2, AN3, AN7 | spread of 46 to 56 counts | 2 to 4 % of the steps |
+  | AN0, AN4, AN5, AN6 | spread of 1 to 2 counts | "no change", 32 to 46 % of the steps |
+
+  A step is only weakly related to the step before it (correlation -0.1 to
+  -0.2 on the lively inputs, -0.4 to -0.6 on the quiet ones) and steps of
+  different inputs hardly at all (0.17 at most). Part of the large
+  movement on the lively inputs may be interference from the board and
+  not noise, and that cannot be told apart with 600 scans, so it is not
+  relied on: counting no more than one bit for a whole scan of eight
+  readings, 512 scans give 512 bits, twice what a 256-bit key needs.
+- **Shown to work:** over three starts, read with the debugger, the
+  generator was in the same state every time before the noise was
+  gathered, and in a different state every time after it, before the
+  network had started. The board HTTPS test
+  (`board_tls_test.py`) passes with this firmware, and the status reports
+  about 3,000 of 4,088 readings changing at start.
+- **A check at every start:** of the 4,088 reading-to-reading comparisons
+  about 3,000 differ. If fewer than one in eight do, or the converter does
+  not answer, the status page says `"noise_source": "analogue converter,
+  QUIET"`. The generators then work as they did before this was added.
+- **What this is not.** It is a measurement on one board at room
+  temperature, not an entropy assessment of the kind standards ask for
+  (a million samples and a battery of tests), and nobody has reviewed it.
+- **The proper way to build a noise source** is a reverse-biased diode or
+  transistor junction in avalanche breakdown, amplified: that is what
+  hardware random number generators use, and its noise is far stronger
+  than a converter's flicker. A board designed for this would have one. Its
+  output can go to any of the AN inputs: the firmware hashes all eight, so
+  it is used without a change to the code, and the survey in the benchmark
+  firmware (`make flash-bench`, which records 600 raw scans) shows what it
+  adds.
+- **Not done: a seed that is rewritten in flash at every start.** It would
+  guarantee that no two starts are alike even if the noise failed. The
+  firmware would have to program its own flash, and the manual warns that
+  a wrong clock setting for that "can destroy the flash memory"; the right
+  setting for this firmware could not be established with certainty, so it
+  was left out.
+
 ## MQTT client
 
 ```c
@@ -403,6 +464,7 @@ On the PC:
 | `make interop-mqtt`, over Linux's TCP against the test broker `tests/mqtt_broker.py` | Connects when the broker appears; logs in as configured; subscribes; publishes each second; 300 messages in a burst answered in order; a message too long skipped; back 1.0 s after the connection was cut and 3.0 s after the broker returned; last will published; wrong password refused and retried, right one accepted; broker found by name through dnsmasq |
 | `make test-crypto`: the cryptography against OpenSSL 4.1.1 and Python | 1,218 checks, 0 failures: SHA-256, HMAC and HKDF against Python; ChaCha20, Poly1305 and X25519 against OpenSSL; P-256 public keys against OpenSSL and, for values near the ends of the range, Python integers; every ECDSA signature accepted by OpenSSL, rejected with one bit changed, and equal to RFC 6979 done in Python; four test vectors from the RFCs |
 | `make interop-tls`: HTTPS against OpenSSL `s_client`, curl and Python `ssl` | Certificate verified by all three; pages, a 100 kB download, POST; 200 requests on one kept connection; the web password, asked and answered on one connection; a second client turned away while one is connected |
+| `make test-wycheproof`: the Project Wycheproof vectors (2026-12-24) | 1,350 checks, 0 failures. X25519: all 518 vectors (264 valid, 254 "acceptable", among them points of low order and on the twist; the 31 with an all-zero result are refused). ChaCha20-Poly1305: 256 valid vectors sealed and opened, 60 invalid ones refused (9 use a nonce length the functions cannot take). HMAC-SHA-256: 66 tags reproduced, 108 wrong ones differ. HKDF-SHA-256: 83 outputs reproduced. **One fault found and fixed:** HKDF gave output for lengths above 255 hashes, where it must refuse (nothing in the stack asks for more than 64 bytes). Wycheproof's ECDSA vectors are signatures to verify; the stack only signs, so they do not apply |
 | `make interop-tls`: what must be refused | TLS 1.2 client: "protocol version" alert; clients without ChaCha20-Poly1305, X25519 or ECDSA: "handshake failure"; plain HTTP or random bytes on the port: alert; 400 damaged ClientHellos: only alerts, silence or a normal answer; a changed byte in ciphertext or tag, and a replayed record: "bad record MAC"; an oversized record: "record overflow"; no sanitizer report throughout |
 | `make interop-mqtt`, against mosquitto 2.1.2 | Status messages arrive; the retained announcement is there; commands sent with QoS 0 and 1 are answered, also with QoS 1; mosquitto publishes the last will when the client dies |
 | `make interop-dhcp`, DNS against dnsmasq 2.93 | Name server taken from DHCP; a host, an alias, a missing name, a name with only an IPv6 address and a written-out address all resolved as they should; repeats answered from the cache (the server saw four queries for seven look-ups) |
@@ -501,7 +563,7 @@ What it does not protect against:
   point). The firmware can be built to serve HTTPS instead (`TLS=1`), which
   encrypts both.
 - **The TLS is home-made.** See the warning in the "TLS" section: unreviewed
-  cryptography and protocol code, random numbers without a hardware source,
+  cryptography and protocol code, random numbers from a home-made noise source,
   timing behaviour unmeasured. It raises the bar from "anyone who can
   capture packets" to "someone prepared to attack the implementation"; it
   is not what a bank would call encryption. If the device is ever to be
@@ -530,10 +592,14 @@ What it does not protect against:
   no authentication. The query number and port keep out forgeries from
   machines that cannot see the query; anyone on the path, and the name
   server itself, can answer what they like.
-- **Weak randomness at power-up.** The secret key is made from the arrival
-  times of frames and of the link coming up, measured to 33 ns. No hardware
-  random number generator is used. Before any traffic has arrived the key
-  depends only on the MAC address.
+- **Randomness without a hardware generator.** The stack's secret key and
+  the TLS generator get electrical noise from the analogue converter at
+  every start and every second after, besides the arrival times of frames
+  measured to 33 ns (see "Randomness" in the TLS section). That is a
+  measured but unreviewed noise source, not a hardware random number
+  generator. Until 2026-12-24 there was none: before traffic arrived, the
+  stack's key depended only on the MAC address and the TLS generator only
+  on its stored seed.
 - **Physical access.** The debug port is open, so the flash can be read and
   rewritten. The chip can be locked, but that gets in the way of development.
 - **The services themselves.** The echo services answer anybody; they are a

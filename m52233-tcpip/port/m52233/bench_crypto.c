@@ -13,6 +13,7 @@
 #include "crypto.h"
 #include "bench_expect.h"
 #include "asm_check.h"
+#include "adc_noise.h"
 
 /* A 32-bit timer, so that operations of several seconds can be timed
  * (the millisecond clock of board.c must be read every two seconds) */
@@ -56,6 +57,19 @@ volatile struct {
 } g_bench;
 
 static uint8_t g_buf[1000], g_out[1016];
+
+/* A survey of the analogue converter's noise: raw readings of the eight
+ * inputs, to be read out with a debugger and studied on a PC */
+#define ADC_SURVEY_SCANS 600
+volatile uint16_t g_adc_raw[ADC_SURVEY_SCANS][8];
+volatile struct {
+    int32_t init;               /* 0 if the converter came up */
+    uint32_t timeouts;
+    uint32_t us_per_scan;       /* microseconds for one scan of the eight inputs */
+    struct adc_noise_stats stats;       /* of a gathering of 512 scans, as the firmware does */
+    uint32_t us_gather;         /* and how long that took */
+    uint8_t digest[2][32];      /* what two gatherings one after the other hashed to */
+} g_adc;
 
 #if CRYPTO_ASM
 /*
@@ -237,6 +251,26 @@ int main(void) {
         g_bench.wrong |= 64;
     }
 #endif
+
+    /* The analogue converter as a noise source */
+    {
+        uint16_t v[8];
+        g_adc.init = adc_noise_init();
+        t0 = DTCN0;
+        for (int i = 0; i < ADC_SURVEY_SCANS; i++) {
+            if (adc_scan(v) != 0) {
+                g_adc.timeouts++;
+            }
+            for (int k = 0; k < 8; k++) {
+                g_adc_raw[i][k] = v[k];
+            }
+        }
+        g_adc.us_per_scan = elapsed_us(t0) / ADC_SURVEY_SCANS;
+        t0 = DTCN0;
+        adc_noise_gather((uint8_t *)g_adc.digest[0], 512, (struct adc_noise_stats *)&g_adc.stats);
+        g_adc.us_gather = elapsed_us(t0);
+        adc_noise_gather((uint8_t *)g_adc.digest[1], 512, 0);
+    }
 
     g_bench.all_correct = g_bench.wrong == 0;
     g_bench.done = 1;

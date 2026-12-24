@@ -51,9 +51,10 @@ void hmac_sha256(const uint8_t *key, size_t keylen, const void *data, size_t len
 
 void hkdf_extract(const uint8_t *salt, size_t saltlen, const uint8_t *ikm, size_t ikmlen,
                   uint8_t prk[32]);
-/* outlen up to 255 * 32 */
-void hkdf_expand(const uint8_t prk[32], const uint8_t *info, size_t infolen, uint8_t *out,
-                 size_t outlen);
+/* Returns 0, or -1 (and writes nothing) for more than 255 * 32 bytes, which
+ * HKDF cannot give */
+int hkdf_expand(const uint8_t prk[32], const uint8_t *info, size_t infolen, uint8_t *out,
+                size_t outlen);
 /* TLS 1.3 HKDF-Expand-Label (RFC 8446, 7.1); label without the "tls13 " prefix */
 void hkdf_expand_label(const uint8_t secret[32], const char *label, const uint8_t *context,
                        size_t contextlen, uint8_t *out, size_t outlen);

@@ -133,6 +133,13 @@ int tls_listen(struct net *n, struct tls_server *s, uint16_t port, const struct 
 /* Call from the main loop, after net_poll() */
 void tls_poll(struct net *n, struct tls_server *s);
 
+/* Stir fresh randomness from the hardware into the random generator. The
+ * generator starts from the identity's seed, the same at every start, and
+ * by itself has only the timing of network events to add: a port that has
+ * a noise source should give it some before the first connection and now
+ * and then afterwards (the M52233 port uses its analogue converter). */
+void tls_add_entropy(struct tls_server *s, const uint8_t *data, size_t len);
+
 /* Encrypt and send. Returns how many bytes were taken: 0 while the
  * previous record is still on its way out (TLS_EV_SENT tells when to try
  * again), at most NET_TLS_TX_MAX otherwise. */

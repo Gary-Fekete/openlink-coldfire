@@ -75,8 +75,8 @@ int main(void) {
             put(g_out, 32);
         } else if (!strcmp(op, "hkdf_expand")) {
             size_t want = (size_t)A(2)[0] << 8 | A(2)[1];
-            hkdf_expand(A(0), A(1), L(1), g_out, want);
-            put(g_out, want);
+            if (hkdf_expand(A(0), A(1), L(1), g_out, want) != 0) { printf("FAIL\n"); fflush(stdout); }
+            else put(g_out, want);
         } else if (!strcmp(op, "label")) {
             char label[64];
             memcpy(label, A(1), L(1));

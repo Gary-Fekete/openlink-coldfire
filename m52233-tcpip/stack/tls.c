@@ -1086,6 +1086,12 @@ void tls_poll(struct net *n, struct tls_server *s) {
 /* Interface                                                           */
 /* ------------------------------------------------------------------ */
 
+void tls_add_entropy(struct tls_server *s, const uint8_t *data, size_t len) {
+    if (s && s->port != 0 && data && len) {
+        drbg_update(s, data, len);
+    }
+}
+
 int tls_listen(struct net *n, struct tls_server *s, uint16_t port, const struct tls_identity *id,
                tls_event_fn event) {
     if (!s || s->port != 0 || port == 0 || !id || !id->cert || !id->key || !id->seed ||

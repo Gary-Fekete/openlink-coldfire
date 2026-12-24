@@ -35,7 +35,10 @@
  * switched from the web page.
  */
 #include <stdint.h>
+#include <string.h>
 #include "board.h"
+#include "adc_noise.h"
+#include "crypto.h"
 #include "fec.h"
 #include "net.h"
 #if NET_WITH_TLS
@@ -69,6 +72,9 @@ volatile struct {
     uint8_t dhcp_leases;        /* addresses obtained from a server so far */
     uint32_t stack_used;        /* the deepest the stack has been, in bytes */
     uint32_t stack_room;        /* what there is for it */
+    uint32_t noise_changes;     /* of 4088 converter readings at start, how many differed from the one before */
+    uint32_t noise_timeouts;    /* scans the converter did not finish */
+    uint8_t noise_ok;           /* 1 if the converter gave noise at start */
 } g_main;
 
 /* How deep the stack gets is measured, not guessed: the unused part is
@@ -167,6 +173,9 @@ static struct http_text build_status(struct net *n, char *buf, uint16_t size) {
 #endif
     put_field(&t, "stack_used", stack_used(), 0);
     put_field(&t, "stack_room", g_main.stack_room, 0);
+    http_put(&t, g_main.noise_ok ? "\"noise_source\": \"analogue converter, working\",\n"
+                                 : "\"noise_source\": \"analogue converter, QUIET\",\n");
+    put_field(&t, "noise_changes", g_main.noise_changes, 0);
     put_field(&t, "uptime_s", n->now_ms / 1000u, 0);
     put_field(&t, "frames_received", g_fec.rx_frames, 0);
     put_field(&t, "frames_sent", g_fec.tx_frames, 0);
@@ -349,6 +358,58 @@ static void tcp_echo(struct net *n, struct tcp_sock *s, enum tcp_event ev) {
     }
 }
 
+/*
+ * Randomness from the analogue converter (adc_noise.c). The chip has no
+ * random number generator, and without this every start begins from the
+ * same stored seed with only the timing of network events to tell one
+ * from the next. At start: 512 scans of the eight inputs, about 50 ms,
+ * for the TLS random generator, and 64 more for the stack's own secrets
+ * (TCP sequence numbers, SYN cookies, ports). Afterwards a few scans
+ * every second.
+ *
+ * What a scan is worth was measured (README): four of the M52233DEMO's
+ * inputs move by dozens of counts from one reading to the next, the other
+ * four by about one. Counting no more than one bit for a whole scan of
+ * eight readings, the 512 scans still give twice what a 256-bit key needs.
+ *
+ * If the converter gives nothing (fewer than one reading in eight
+ * changing, or scans timing out), the status says so. The generators then
+ * work as they did before, which is weak at start-up but not broken.
+ */
+#define NOISE_SCANS_AT_START 512
+
+static void noise_stir(unsigned scans) {
+    uint8_t fresh[32];
+    uint32_t w;
+
+    adc_noise_gather(fresh, scans, 0);
+#if NET_WITH_TLS
+    tls_add_entropy(&g_tls, fresh, 16);
+#endif
+    for (int i = 16; i < 32; i += 4) {      /* the other half, for the stack: never the same bytes twice */
+        memcpy(&w, fresh + i, 4);
+        net_add_entropy(&g_net, w);
+    }
+    crypto_wipe(fresh, sizeof(fresh));
+}
+
+static void noise_at_start(void) {
+    uint8_t fresh[32];
+    struct adc_noise_stats st;
+
+    adc_noise_init();
+    adc_noise_gather(fresh, NOISE_SCANS_AT_START, &st);
+#if NET_WITH_TLS
+    tls_add_entropy(&g_tls, fresh, sizeof(fresh));
+#endif
+    crypto_wipe(fresh, sizeof(fresh));
+    noise_stir(64);
+
+    g_main.noise_changes = st.changes;
+    g_main.noise_timeouts = st.timeouts;
+    g_main.noise_ok = st.timeouts == 0 && st.changes >= 8u * (NOISE_SCANS_AT_START - 1) / 8u;
+}
+
 int main(void) {
     board_init();
     stack_paint();
@@ -373,8 +434,10 @@ int main(void) {
     mqtt_setup(&g_net);
 #endif
 
+    noise_at_start();
     fec_init(&MAC);
 
+    uint32_t noise_ms = 0;
     uint32_t blink_ms = 0;
     uint32_t seen_rx = 0, seen_tx = 0;
     uint8_t link_was = 0;
@@ -413,6 +476,10 @@ int main(void) {
         if (now - blink_ms >= 500) {
             blink_ms = now;
             board_led_toggle(0);
+        }
+        if (now - noise_ms >= 1000) {
+            noise_ms = now;
+            noise_stir(8);
         }
         board_led(1, g_fec.link);
         if (g_fec.rx_frames != seen_rx || g_fec.tx_frames != seen_tx) {
